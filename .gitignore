@@ -1,0 +1,22 @@
+# локальная конфигурация: пароль БД, пути, часовой пояс конкретной установки
+config.json
+config.json.*
+.initial-admin-password
+
+# зависимости и собранные дистрибутивы
+node_modules/
+vendor/
+runtime/
+*.tar.gz
+*.tgz
+
+# исходные дампы и выгрузки
+dumps/
+*.sql.gz
+*.csv
+
+# служебное
+.claude/
+npm-debug.log*
+.DS_Store
+*.swp

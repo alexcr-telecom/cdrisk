@@ -1,0 +1,367 @@
+#!/usr/bin/env node
+'use strict';
+/**
+ * cdrisk ETL — collapses per-leg `cdr` rows into one row per call (linkedid)
+ * in `cdr_calls`, then enriches them from `cel` and `queuelog` when those exist.
+ *
+ *   node bin/etl.js                  incremental (last runs + overlap)
+ *   node bin/etl.js --full           rebuild everything
+ *   node bin/etl.js --since 2026-06-01 [--until 2026-07-01]
+ *   node bin/etl.js --days 7         last 7 days
+ *   node bin/etl.js --create-indexes add helper indexes to cdr/cel (see below)
+ *
+ * Compatibility: the SQL avoids window functions, REGEXP_REPLACE and JSON_VALUE,
+ * so it runs on MariaDB 5.5 (FreePBX 13-15 / SNG7) as well as on 10.x.
+ *
+ * Large installations: work is done in date chunks (--chunk-days, default 1)
+ * driven by the `calldate` index, with an overlap so calls that straddle a
+ * chunk border are still aggregated from all of their legs.
+ */
+const fs = require('fs');
+const path = require('path');
+const { config, getPool, query, one, ROOT } = require('../lib/db');
+const settings = require('../lib/settings');
+const { peerExpr, fmtLocal } = require('../lib/sql');
+const env = require('../lib/env');
+
+const esc = require('mysql2').escape;
+
+const EXT_RE = config.dialplan.internalExtensionPattern || '^[0-9]{2,6}$';
+const LOCAL_PREFIXES = (config.dialplan.localPrefixes || []).map((p) => `'${p}%'`);
+const notLocal = LOCAL_PREFIXES.length
+  ? `AND ${LOCAL_PREFIXES.map((p) => `${peerExpr('dstchannel')} NOT LIKE ${p}`).join(' AND ')}`
+  : '';
+const queueCtx = (config.dialplan.queueContexts || ['ext-queues']).map((c) => `'${c}'`).join(',');
+
+// which cdr column carries the recording file name (settings → recordings.field)
+const RECFIELD = (() => {
+  const f = settings.recordings().field;
+  if (f === 'auto') return "COALESCE(NULLIF(recordingfile,''), NULLIF(userfield,''))";
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(f) ? `\`${f}\`` : '`recordingfile`';
+})();
+
+// tie-breaker column when ordering the legs of one call: stock FreePBX cdr
+// has no `id`, only `sequence`
+let ORD = 'id';
+
+/** nth tab-separated field of the packed "first leg" string */
+const fld = (n) => `SUBSTRING_INDEX(SUBSTRING_INDEX(a.first_leg, '\\t', ${n}), '\\t', -1)`;
+
+/* ------------------------------------------------------------ environment */
+
+async function inspect() {
+  const v = await one('SELECT VERSION() AS v');
+  const tables = await query("SHOW TABLES LIKE 'cel'");
+  const ql = await query("SHOW TABLES LIKE 'queuelog'");
+  let queuelogRows = 0;
+  if (ql.length) {
+    const r = await one('SELECT COUNT(*) n FROM queuelog').catch(() => ({ n: 0 }));
+    queuelogRows = r ? r.n : 0;
+  }
+  const cdrRows = await one(
+    `SELECT table_rows n FROM information_schema.tables
+     WHERE table_schema = DATABASE() AND table_name = 'cdr'`
+  ).catch(() => null);
+  return {
+    version: v.v,
+    hasCel: tables.length > 0,
+    hasQueuelog: ql.length > 0 && queuelogRows > 0,
+    cdrRows: cdrRows ? Number(cdrRows.n) : 0,
+  };
+}
+
+async function ensureSchema(env, createIndexes) {
+  const ddl = fs.readFileSync(path.join(ROOT, 'sql', 'schema.sql'), 'utf8');
+  const statements = ddl
+    .split(/;\s*$/m)
+    .map((s) => s.replace(/^\s*--.*$/gm, '').trim())
+    .filter(Boolean);
+  for (const stmt of statements) await query(stmt);
+
+  // These indexes speed the ETL up, but on a multi-million row cdr table
+  // ALTER TABLE can lock writes for a long time — never do it behind the
+  // operator's back, only on explicit --create-indexes.
+  const idx = [
+    'ALTER TABLE cdr ADD INDEX linkedid_idx (linkedid)',
+    ...(env.hasCel ? ['ALTER TABLE cel ADD INDEX eventtime_idx (eventtime)'] : []),
+  ];
+  if (!createIndexes) {
+    if (env.cdrRows > 2000000) {
+      console.log(`[etl] cdr ≈ ${env.cdrRows.toLocaleString('en-US')} строк — вспомогательные индексы не создаются автоматически.`);
+      console.log('[etl] при простое можно ускорить обработку: node bin/etl.js --create-indexes');
+    }
+    return;
+  }
+  for (const sql of idx) {
+    try {
+      console.log(`[etl] ${sql}`);
+      await query(sql);
+    } catch (e) {
+      if (![1061, 1142, 1044].includes(e.errno)) throw e;   // duplicate / no rights
+    }
+  }
+}
+
+/* --------------------------------------------------------------- pass 1 -- */
+/** Aggregates cdr legs into one row per linkedid for [from, to). */
+async function loadCalls(from, to, overlapMinutes) {
+  const lower = from
+    ? `AND calldate >= DATE_SUB(${esc(from)}, INTERVAL ${overlapMinutes} MINUTE)`
+    : '';
+  const upper = to ? `AND calldate < ${esc(to)}` : '';
+  // legs whose call started before this chunk belong to the previous chunk
+  const having = from ? `HAVING MIN(calldate) >= ${esc(from)}` : '';
+
+  const sql = `
+INSERT INTO cdr_calls
+  (linkedid, calldate, enddate, direction, src, src_name, dst, did, trunk, queue, agent,
+   disposition, duration, billsec, waitsec, legs, attempts, recordingfile)
+SELECT
+  a.linkedid,
+  a.calldate,
+  DATE_ADD(a.calldate, INTERVAL a.duration SECOND)          AS enddate,
+  CASE
+    WHEN ${fld(1)} NOT REGEXP '${EXT_RE}'   THEN 'in'
+    WHEN a.out_trunk IS NOT NULL            THEN 'out'
+    WHEN ${fld(5)} REGEXP '^[+]?[0-9]{7,}$' THEN 'out'
+    WHEN ${fld(1)} REGEXP '${EXT_RE}'       THEN 'internal'
+    ELSE 'unknown'
+  END                                                       AS direction,
+  COALESCE(NULLIF(${fld(2)}, ''), NULLIF(${fld(3)}, ''),
+           SUBSTRING_INDEX(SUBSTRING_INDEX(${fld(4)}, '<', -1), '>', 1), '')  AS src,
+  TRIM(BOTH '"' FROM TRIM(SUBSTRING_INDEX(${fld(4)}, '<', 1)))                AS src_name,
+  ${fld(5)}                                                 AS dst,
+  COALESCE(a.did, '')                                       AS did,
+  COALESCE(CASE WHEN ${fld(1)} NOT REGEXP '${EXT_RE}' THEN ${fld(1)} END,
+           a.out_trunk, '')                                 AS trunk,
+  COALESCE(a.queue, '')                                     AS queue,
+  COALESCE(a.agent, '')                                     AS agent,
+  CASE WHEN a.any_answered THEN 'ANSWERED'
+       WHEN a.any_busy     THEN 'BUSY'
+       WHEN a.any_failed AND NOT a.any_noanswer THEN 'FAILED'
+       ELSE 'NO ANSWER' END                                 AS disposition,
+  a.duration, a.billsec,
+  GREATEST(0, CAST(${fld(6)} AS SIGNED) - CAST(${fld(7)} AS SIGNED))          AS waitsec,
+  a.legs, a.attempts,
+  COALESCE(a.recordingfile, '')                             AS recordingfile
+FROM (
+  SELECT linkedid,
+         MIN(calldate)                                      AS calldate,
+         COUNT(*)                                           AS legs,
+         COUNT(DISTINCT dstchannel)                         AS attempts,
+         MAX(duration)                                      AS duration,
+         MAX(billsec)                                       AS billsec,
+         MAX(disposition = 'ANSWERED')                      AS any_answered,
+         MAX(disposition = 'BUSY')                          AS any_busy,
+         MAX(disposition = 'FAILED')                        AS any_failed,
+         MAX(disposition = 'NO ANSWER')                     AS any_noanswer,
+         MAX(NULLIF(did, ''))                               AS did,
+         MAX(NULLIF(${RECFIELD}, ''))                       AS recordingfile,
+         -- очередь: контекст ext-queues либо приложение Queue (у FreePBX
+         -- очередные звонки часто идут через from-internal)
+         MAX(CASE WHEN dcontext IN (${queueCtx}) THEN dst
+                  WHEN lastapp = 'Queue' AND lastdata <> ''
+                       THEN SUBSTRING_INDEX(lastdata, ',', 1) END) AS queue,
+         -- originating leg (uniqueid = linkedid, earliest start): packed as
+         -- peer \\t src \\t cnum \\t clid \\t dst \\t duration \\t billsec
+         SUBSTRING_INDEX(GROUP_CONCAT(
+           CONCAT_WS('\\t', ${peerExpr('channel')}, src, cnum, clid, dst, duration, billsec)
+           ORDER BY (uniqueid = linkedid) DESC, calldate ASC, ${ORD} ASC SEPARATOR '\\n'), '\\n', 1)
+                                                            AS first_leg,
+         -- extension that answered, longest talk time first
+         SUBSTRING_INDEX(GROUP_CONCAT(
+           CASE WHEN disposition = 'ANSWERED' AND dstchannel <> ''
+                     AND ${peerExpr('dstchannel')} REGEXP '${EXT_RE}'
+                THEN ${peerExpr('dstchannel')} END
+           ORDER BY billsec DESC, ${ORD} ASC), ',', 1)      AS agent,
+         -- first non-extension destination peer = the trunk we dialled out on
+         SUBSTRING_INDEX(GROUP_CONCAT(
+           CASE WHEN dstchannel <> ''
+                     AND ${peerExpr('dstchannel')} NOT REGEXP '${EXT_RE}' ${notLocal}
+                THEN ${peerExpr('dstchannel')} END
+           ORDER BY calldate ASC, ${ORD} ASC), ',', 1)      AS out_trunk
+  FROM cdr
+  WHERE 1 = 1 ${lower} ${upper}
+  GROUP BY linkedid
+  ${having}
+) a
+ON DUPLICATE KEY UPDATE
+  calldate = VALUES(calldate), enddate = VALUES(enddate), direction = VALUES(direction),
+  src = VALUES(src), src_name = VALUES(src_name), dst = VALUES(dst), did = VALUES(did),
+  trunk = VALUES(trunk), queue = VALUES(queue), agent = VALUES(agent),
+  disposition = VALUES(disposition), duration = VALUES(duration), billsec = VALUES(billsec),
+  waitsec = VALUES(waitsec), legs = VALUES(legs), attempts = VALUES(attempts),
+  recordingfile = VALUES(recordingfile)`;
+
+  const [res] = await getPool().query(sql);
+  return res.affectedRows;
+}
+
+/* --------------------------------------------------------------- pass 2 -- */
+/** CEL gives the exact ring/talk boundaries, hangup cause and transfers. */
+async function enrichFromCel(from, to) {
+  const cond = [];
+  if (from) cond.push(`eventtime >= ${esc(from)}`);
+  if (to) cond.push(`eventtime < ${esc(to)}`);
+  const where = cond.length ? `WHERE ${cond.join(' AND ')}` : '';
+
+  // JSON parsed with string functions — MariaDB 5.5 has no JSON_VALUE
+  const jsonNum = (col, key) =>
+    `CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(${col}, '"${key}":', -1), ',', 1) AS SIGNED)`;
+  const jsonStr = (col, key) =>
+    `SUBSTRING_INDEX(SUBSTRING_INDEX(${col}, '"${key}":"', -1), '"', 1)`;
+
+  const sql = `
+UPDATE cdr_calls c
+JOIN (
+  SELECT linkedid,
+         MIN(eventtime)                                                       AS start_at,
+         MAX(eventtime)                                                       AS end_at,
+         MIN(CASE WHEN eventtype = 'BRIDGE_ENTER' AND uniqueid = linkedid
+                  THEN eventtime END)                                         AS bridge_at,
+         SUM(eventtype IN ('ATTENDEDTRANSFER','BLINDTRANSFER'))                AS transfers,
+         MAX(CASE WHEN eventtype = 'HANGUP' AND uniqueid = linkedid
+                  THEN extra END)                                             AS hup,
+         MAX(CASE WHEN eventtype = 'CHAN_START' AND uniqueid = linkedid
+                  THEN channame END)                                          AS master_chan
+  FROM cel
+  ${where}
+  GROUP BY linkedid
+) e ON e.linkedid = c.linkedid
+SET c.enddate     = e.end_at,
+    c.transfers   = LEAST(127, COALESCE(e.transfers, 0)),
+    c.waitsec     = GREATEST(0, TIMESTAMPDIFF(SECOND, e.start_at,
+                      COALESCE(CASE WHEN c.disposition = 'ANSWERED' THEN e.bridge_at END, e.end_at))),
+    c.hangupcause = COALESCE(${jsonNum('e.hup', 'hangupcause')}, 0),
+    c.hangup_by   = CASE
+        WHEN e.hup IS NULL THEN ''
+        WHEN ${jsonStr('e.hup', 'hangupsource')} = '' THEN ''
+        WHEN ${jsonStr('e.hup', 'hangupsource')} = e.master_chan THEN 'caller'
+        WHEN ${jsonStr('e.hup', 'hangupsource')} LIKE 'dialplan%' THEN 'system'
+        ELSE 'callee' END`;
+  const [res] = await getPool().query(sql);
+  return res.affectedRows;
+}
+
+/* --------------------------------------------------------------- pass 3 -- */
+/** queue_log carries the real hold time — better than anything cdr can give. */
+async function enrichFromQueuelog(from, to) {
+  const cond = [];
+  if (from) cond.push(`time >= ${esc(from)}`);
+  if (to) cond.push(`time < ${esc(to)}`);
+  const where = cond.length ? `WHERE ${cond.join(' AND ')}` : '';
+
+  const sql = `
+UPDATE cdr_calls c
+JOIN (
+  SELECT callid,
+         MAX(CASE WHEN event = 'CONNECT' THEN CAST(data1 AS SIGNED) END)  AS hold,
+         MAX(CASE WHEN event = 'ABANDON' THEN CAST(data3 AS SIGNED) END)  AS abandon_wait,
+         MAX(CASE WHEN event = 'EXITWITHTIMEOUT' THEN CAST(data3 AS SIGNED) END) AS timeout_wait
+  FROM queuelog
+  ${where}
+  GROUP BY callid
+) q ON q.callid = c.linkedid
+SET c.waitsec = COALESCE(q.hold, q.abandon_wait, q.timeout_wait, c.waitsec)
+WHERE c.queue <> ''`;
+  const [res] = await getPool().query(sql);
+  return res.affectedRows;
+}
+
+/* ------------------------------------------------------------------ main */
+
+const fmtDate = fmtLocal;   // в cdr лежит локальное время сервера, не UTC
+const parseDate = (s) => new Date(String(s).replace(' ', 'T') + (s.length <= 10 ? 'T00:00:00' : ''));
+
+async function main() {
+  const args = process.argv.slice(2);
+  const has = (f) => args.includes(f);
+  const val = (f, d) => (has(f) ? args[args.indexOf(f) + 1] : d);
+
+  const full = has('--full');
+  const createIndexes = has('--create-indexes');
+  const chunkDays = Math.max(1, parseInt(val('--chunk-days', '1'), 10));
+  const overlapMin = Math.max(0, parseInt(val('--overlap-minutes', '120'), 10));
+  const quiet = has('--quiet');
+
+  const environment = await inspect();
+  ORD = await env.cdrOrderColumn();
+  console.log(`[etl] MariaDB/MySQL ${environment.version} · cel: ${environment.hasCel ? 'да' : 'нет'} · ` +
+              `queue_log: ${environment.hasQueuelog ? 'да' : 'нет'} · порядок плеч: ${ORD}`);
+  await ensureSchema(environment, createIndexes);
+  await query('SET SESSION group_concat_max_len = 1048576');
+
+  // ---- period
+  let since = val('--since', null);
+  const until = val('--until', null);
+  const days = val('--days', null);
+
+  if (full) {
+    await query('TRUNCATE TABLE cdr_calls');
+  } else if (days) {
+    const d = new Date(Date.now() - parseInt(days, 10) * 86400000);
+    since = fmtDate(d);
+  } else if (!since) {
+    const row = await one('SELECT MAX(calldate) AS m FROM cdr_calls');
+    if (row && row.m) {
+      const d = new Date(String(row.m).replace(' ', 'T'));
+      d.setDate(d.getDate() - (config.etl.overlapDays || 2));
+      since = fmtDate(d);
+    }
+  }
+  if (!since) {
+    const row = await one('SELECT MIN(calldate) AS m FROM cdr');
+    since = row && row.m ? String(row.m) : fmtDate(new Date(Date.now() - 30 * 86400000));
+  }
+  const endRow = await one('SELECT MAX(calldate) AS m FROM cdr');
+  const end = until ? parseDate(until) : new Date(new Date(String(endRow.m).replace(' ', 'T')).getTime() + 1000);
+
+  // ---- chunked run
+  const t0 = Date.now();
+  let cursor = parseDate(since);
+  let merged = 0;
+  let cel = 0;
+  let ql = 0;
+  let chunks = 0;
+
+  while (cursor < end) {
+    const next = new Date(Math.min(cursor.getTime() + chunkDays * 86400000, end.getTime()));
+    const from = fmtDate(cursor);
+    const to = fmtDate(next);
+    const ct = Date.now();
+
+    const n = await loadCalls(from, to, overlapMin);
+    merged += n;
+    if (environment.hasCel) cel += await enrichFromCel(from, to);
+    if (environment.hasQueuelog) ql += await enrichFromQueuelog(from, to);
+    chunks += 1;
+
+    if (!quiet) {
+      process.stdout.write(
+        `\r[etl] ${from.slice(0, 10)} … ${to.slice(0, 10)}  звонков: ${merged}` +
+        `  (${Math.round((Date.now() - ct))} мс/чанк)          `
+      );
+    }
+    cursor = next;
+  }
+  if (!quiet) process.stdout.write('\n');
+
+  const total = await one('SELECT COUNT(*) n, MIN(calldate) mn, MAX(calldate) mx FROM cdr_calls');
+  await query(
+    "INSERT INTO cdr_calls_state (k,v) VALUES ('last_run', ?) ON DUPLICATE KEY UPDATE v = VALUES(v)",
+    [new Date().toISOString()]
+  );
+
+  console.log(
+    `[etl] ${full ? 'полный пересчёт' : `с ${since}`} · чанков: ${chunks} · строк сводки: ${merged}` +
+    (environment.hasCel ? ` · cel: ${cel}` : '') + (environment.hasQueuelog ? ` · queue_log: ${ql}` : '') +
+    ` · всего звонков: ${total.n} (${total.mn} .. ${total.mx}) за ${Math.round((Date.now() - t0) / 1000)} с`
+  );
+  await getPool().end();
+}
+
+main().catch(async (e) => {
+  console.error('[etl] ошибка:', e.sqlMessage || e.message);
+  await getPool().end().catch(() => {});
+  process.exit(1);
+});

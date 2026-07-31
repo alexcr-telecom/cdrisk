@@ -1,0 +1,61 @@
+{
+  "http": {
+    "host": "127.0.0.1",
+    "port": 3010,
+    "basePath": "/cdrisk"
+  },
+  "db": {
+    "host": "127.0.0.1",
+    "port": 3306,
+    "user": "cdrisk",
+    "password": "ЗАМЕНИТЕ_НА_ПАРОЛЬ",
+    "database": "asteriskcdrdb",
+    "connectionLimit": 8,
+    "timezone": "local"
+  },
+  "auth": {
+    "sessionDays": 7
+  },
+  "recordings": {
+    "field": "recordingfile",
+    "root": "/var/spool/asterisk/monitor",
+    "extraRoots": [],
+    "paths": [
+      "{root}/{Y}/{m}/{d}/{file}",
+      "{root}/{file}"
+    ],
+    "altExtensions": [
+      ".wav",
+      ".mp3",
+      ".WAV",
+      ".gsm",
+      ".ogg"
+    ]
+  },
+  "admin": {
+    "maxPurge": 50000
+  },
+  "ui": {
+    "defaultLang": "ru",
+    "defaultRange": "7d",
+    "pageSize": 50,
+    "title": "CDRisk"
+  },
+  "etl": {
+    "overlapDays": 2
+  },
+  "data": {
+    "pbxTimezone": "Europe/Moscow"
+  },
+  "dialplan": {
+    "queueContexts": [
+      "ext-queues"
+    ],
+    "internalExtensionPattern": "^[0-9]{2,6}$",
+    "localPrefixes": [
+      "FMGL",
+      "FMPR",
+      "SIPTRANSFER"
+    ]
+  }
+}

@@ -1,0 +1,10 @@
+[Unit]
+Description=CDRisk — incremental CDR/CEL summary rebuild
+After=mariadb.service
+Wants=mariadb.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/cdrisk
+ExecStart=/usr/bin/node bin/etl.js
+SyslogIdentifier=cdrisk-etl

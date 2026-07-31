@@ -1,0 +1,17 @@
+{
+  "name": "cdrisk",
+  "version": "1.0.0",
+  "description": "Asterisk CDR/CEL web statistics",
+  "private": true,
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "etl": "node bin/etl.js",
+    "test": "node test/ui-smoke.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "express": "^4.19.2",
+    "mysql2": "^3.11.0"
+  }
+}

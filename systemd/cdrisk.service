@@ -1,0 +1,24 @@
+[Unit]
+Description=CDRisk — Asterisk CDR/CEL web statistics
+After=network.target mariadb.service
+Wants=mariadb.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/cdrisk
+ExecStart=/usr/bin/node server.js
+Restart=on-failure
+RestartSec=3
+Environment=NODE_ENV=production
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cdrisk
+
+# the service only needs to read/delete recordings and read its own directory
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/opt/cdrisk /var/spool/asterisk/monitor
+
+[Install]
+WantedBy=multi-user.target

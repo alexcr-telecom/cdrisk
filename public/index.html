@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CDRisk — статистика Asterisk</title>
+<link rel="stylesheet" href="app.css?v=6">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>📞</text></svg>">
+</head>
+<body>
+
+<!-- ------------------------------------------------------------- sign in -->
+<div id="login" class="login" hidden>
+  <form class="login-card" id="login-form">
+    <div class="login-brand"><span class="dot"></span> CDRisk</div>
+    <p class="login-sub" data-i18n="login.sub">Статистика звонков Asterisk</p>
+    <label data-i18n="login.user">Пользователь</label>
+    <input name="username" autocomplete="username" required autofocus>
+    <label data-i18n="login.pass">Пароль</label>
+    <input name="password" type="password" autocomplete="current-password" required>
+    <div class="login-error" id="login-error" hidden></div>
+    <button type="submit" class="btn primary" data-i18n="login.submit">Войти</button>
+    <div class="login-foot">
+      <button type="button" class="linkbtn" data-lang="ru">Русский</button>
+      <button type="button" class="linkbtn" data-lang="en">English</button>
+    </div>
+  </form>
+</div>
+
+<!-- ----------------------------------------------------------------- app -->
+<div id="app" hidden>
+  <header class="topbar">
+    <div class="brand"><span class="dot"></span> CDRisk</div>
+    <button class="iconbtn back" id="btn-back" hidden>← <span data-i18n="nav.back">Назад</span></button>
+    <nav class="tabs" id="tabs">
+      <button class="tab active" data-view="dashboard" data-i18n="nav.dashboard">Дашборд</button>
+      <button class="tab" data-view="calls" data-i18n="nav.calls">Звонки</button>
+      <button class="tab" data-view="agents" data-i18n="nav.agents">Операторы</button>
+      <button class="tab" data-view="queues" data-i18n="nav.queues">Очереди</button>
+      <button class="tab admin-only" data-view="admin" data-i18n="nav.admin" hidden>Администрирование</button>
+    </nav>
+    <div class="topbar-right">
+      <button class="iconbtn" id="theme-toggle" title="Theme">◐</button>
+      <button class="iconbtn" id="lang-toggle">RU</button>
+      <div class="usermenu">
+        <button class="iconbtn user" id="user-btn"><span id="user-name">—</span> ▾</button>
+        <div class="menu" id="user-menu" hidden>
+          <div class="menu-head"><b id="menu-user"></b><span id="menu-role" class="pill"></span></div>
+          <div class="menu-scope" id="menu-scope"></div>
+          <button class="menu-item" id="btn-password" data-i18n="menu.password">Сменить пароль</button>
+          <button class="menu-item" id="btn-logout" data-i18n="menu.logout">Выйти</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- shared filter bar -->
+  <section class="filters" id="filters">
+    <div class="fgroup ranges" id="range-presets"></div>
+    <div class="fgroup">
+      <input type="date" id="f-from" class="ctl"><span class="dash">—</span><input type="date" id="f-to" class="ctl">
+    </div>
+    <div class="fgroup">
+      <select id="f-direction" class="ctl"></select>
+      <select id="f-disposition" class="ctl"></select>
+      <select id="f-queue" class="ctl"></select>
+      <select id="f-agent" class="ctl"></select>
+      <select id="f-extension" class="ctl"></select>
+      <select id="f-did" class="ctl"></select>
+    </div>
+    <div class="fgroup grow">
+      <input id="f-search" class="ctl search" placeholder="🔍">
+    </div>
+    <button class="btn" id="f-reset" data-i18n="filters.reset">Сбросить</button>
+    <span class="meta" id="filter-meta"></span>
+  </section>
+
+  <main id="main">
+    <section class="view" id="view-dashboard"></section>
+    <section class="view" id="view-calls" hidden></section>
+    <section class="view" id="view-agents" hidden></section>
+    <section class="view" id="view-queues" hidden></section>
+    <section class="view" id="view-admin" hidden></section>
+  </main>
+
+  <footer class="foot">
+    <span id="foot-meta"></span>
+  </footer>
+</div>
+
+<div id="modal-root"></div>
+<div id="toast-root" class="toasts"></div>
+
+<script src="i18n.js?v=6"></script>
+<script src="charts.js?v=6"></script>
+<script src="app.js?v=6"></script>
+</body>
+</html>
