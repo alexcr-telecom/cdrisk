@@ -35,6 +35,14 @@ ETL_DAYS="30"
 DO_DEPS="yes"
 DRY_RUN="no"
 ASSUME_YES="no"
+CHECK_ONLY="no"
+PORT_EXPLICIT="no"
+
+# то, что вычитывается из конфигов АТС (см. detect_freepbx)
+FREEPBX="no"
+FPBX_DB_USER=""; FPBX_DB_PASS=""; FPBX_DB_HOST=""; FPBX_DB_NAME=""
+FPBX_CDR_NAME=""; FPBX_SOURCE=""
+CDR_DB_NAME=""; CDR_DB_USER=""; CDR_DB_PASS=""; CDR_DB_HOST=""; CDR_SOURCE=""
 
 usage() {
   cat <<EOF
@@ -63,6 +71,7 @@ CDRisk ${VERSION} — установка
                        0 — всю историю; на больших базах это долго)
   --skip-etl           не строить сводку при установке
   --skip-deps          не ставить пакеты (Node.js уже есть)
+  --check              проверить готовность системы и выйти (ничего не менять)
   --dry-run            только показать команды
   -y, --yes            не задавать вопросов
   -h, --help           эта справка
@@ -73,7 +82,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --prefix) PREFIX="$2"; shift 2;;
     --name) SERVICE="$2"; shift 2;;
-    --port) PORT="$2"; shift 2;;
+    --port) PORT="$2"; PORT_EXPLICIT="yes"; shift 2;;
     --bind) BIND="$2"; shift 2;;
     --path) BASE_PATH="$2"; shift 2;;
     --server-name) SERVER_NAME="$2"; shift 2;;
@@ -91,6 +100,7 @@ while [[ $# -gt 0 ]]; do
     --etl-days) ETL_DAYS="$2"; shift 2;;
     --skip-etl) DO_ETL="no"; shift;;
     --skip-deps) DO_DEPS="no"; shift;;
+    --check) CHECK_ONLY="yes"; shift;;
     --dry-run) DRY_RUN="yes"; shift;;
     -y|--yes) ASSUME_YES="yes"; shift;;
     -h|--help) usage; exit 0;;
@@ -136,28 +146,115 @@ detect_os() {
 }
 
 # ----------------------------------------------------------- FreePBX detect
+# Доступ к БД берём из конфигов АТС, чтобы установка не требовала ручного ввода:
+#   /etc/freepbx.conf            AMPDBUSER/PASS/HOST/NAME, иногда CDRDBNAME
+#   /etc/amportal.conf           то же самое в старых сборках (FreePBX <= 12, SNG7)
+#   freepbx_settings             самое надёжное место для имени базы CDR
+#   /etc/asterisk/cdr_mysql.conf отдельная учётка, если CDR пишется напрямую
+#   /etc/odbc.ini                имя базы, если CDR пишется через ODBC
+
+# «ключ = значение» из ini/conf без секций (amportal.conf, cdr_mysql.conf)
+ini_get() {
+  local file="$1" key="$2"
+  [[ -r "$file" ]] || return 0
+  sed -n "s/^[[:space:]]*${key}[[:space:]]*=>\{0,1\}[[:space:]]*//Ip" "$file" \
+    | head -1 | sed 's/[";]*$//; s/^"//; s/[[:space:]]*$//'
+}
+
+read_freepbx_conf() {
+  local f=/etc/freepbx.conf u p h db cdr
+  [[ -r "$f" ]] || return 1
+  if command -v php >/dev/null 2>&1; then
+    local dump
+    dump=$(php -r "include '$f';
+      foreach (['AMPDBUSER','AMPDBPASS','AMPDBHOST','AMPDBNAME','CDRDBNAME'] as \$k)
+        echo \$k, '=', isset(\$amp_conf[\$k]) ? \$amp_conf[\$k] : '', \"\n\";" 2>/dev/null)
+    u=$(sed -n 's/^AMPDBUSER=//p' <<<"$dump")
+    p=$(sed -n 's/^AMPDBPASS=//p' <<<"$dump")
+    h=$(sed -n 's/^AMPDBHOST=//p' <<<"$dump")
+    db=$(sed -n 's/^AMPDBNAME=//p' <<<"$dump")
+    cdr=$(sed -n 's/^CDRDBNAME=//p' <<<"$dump")
+  else
+    u=$(grep -o "AMPDBUSER'\][^;]*" "$f" | head -1 | cut -d"'" -f3)
+    p=$(grep -o "AMPDBPASS'\][^;]*" "$f" | head -1 | cut -d"'" -f3)
+    h=$(grep -o "AMPDBHOST'\][^;]*" "$f" | head -1 | cut -d"'" -f3)
+    db=$(grep -o "AMPDBNAME'\][^;]*" "$f" | head -1 | cut -d"'" -f3)
+    cdr=$(grep -o "CDRDBNAME'\][^;]*" "$f" | head -1 | cut -d"'" -f3)
+  fi
+  [[ -n "$u" ]] && FPBX_DB_USER="$u"
+  [[ -n "$p" ]] && FPBX_DB_PASS="$p"
+  [[ -n "$h" ]] && FPBX_DB_HOST="$h"
+  [[ -n "$db" ]] && FPBX_DB_NAME="$db"
+  [[ -n "$cdr" ]] && FPBX_CDR_NAME="$cdr"
+  FPBX_SOURCE="/etc/freepbx.conf"
+  return 0
+}
+
+read_amportal_conf() {
+  local f=/etc/amportal.conf u p h db cdr
+  [[ -r "$f" ]] || return 0
+  u=$(ini_get "$f" AMPDBUSER); p=$(ini_get "$f" AMPDBPASS)
+  h=$(ini_get "$f" AMPDBHOST); db=$(ini_get "$f" AMPDBNAME); cdr=$(ini_get "$f" CDRDBNAME)
+  [[ -z "$FPBX_DB_USER" && -n "$u" ]] && FPBX_DB_USER="$u"
+  [[ -z "$FPBX_DB_PASS" && -n "$p" ]] && FPBX_DB_PASS="$p"
+  [[ -z "$FPBX_DB_HOST" && -n "$h" ]] && FPBX_DB_HOST="$h"
+  [[ -z "$FPBX_DB_NAME" && -n "$db" ]] && FPBX_DB_NAME="$db"
+  [[ -z "$FPBX_CDR_NAME" && -n "$cdr" ]] && FPBX_CDR_NAME="$cdr"
+  [[ -n "$u$p$db" ]] && FPBX_SOURCE="${FPBX_SOURCE:-/etc/amportal.conf}"
+  return 0
+}
+
+# CDR может писаться мимо FreePBX — своей учёткой (cdr_mysql.conf) или через ODBC
+read_cdr_backend_conf() {
+  local f=/etc/asterisk/cdr_mysql.conf db
+  if [[ -r "$f" ]]; then
+    db=$(ini_get "$f" dbname)
+    [[ -n "$db" ]] && CDR_DB_NAME="$db"
+    CDR_DB_USER=$(ini_get "$f" user)
+    CDR_DB_PASS=$(ini_get "$f" password)
+    local h; h=$(ini_get "$f" hostname)
+    [[ -n "$h" ]] && CDR_DB_HOST="$h"
+    [[ -n "$db" ]] && CDR_SOURCE="$f"
+  fi
+  # ODBC: cdr_adaptive_odbc.conf -> connection=DSN -> /etc/odbc.ini -> Database=
+  local a=/etc/asterisk/cdr_adaptive_odbc.conf dsn
+  if [[ -z "$CDR_DB_NAME" && -r "$a" ]]; then
+    dsn=$(ini_get "$a" connection)
+    if [[ -n "$dsn" && -r /etc/odbc.ini ]]; then
+      db=$(sed -n "/^\[$dsn\]/,/^\[/p" /etc/odbc.ini | sed -n 's/^[[:space:]]*Database[[:space:]]*=[[:space:]]*//Ip' | head -1)
+      [[ -n "$db" ]] && { CDR_DB_NAME="$db"; CDR_SOURCE="/etc/odbc.ini (DSN ${dsn})"; }
+    fi
+  fi
+}
+
+# имя базы CDR, записанное в настройках FreePBX (самый достоверный источник)
+read_cdrdbname_from_settings() {
+  [[ -n "$FPBX_DB_USER" && -n "$FPBX_DB_NAME" ]] || return 0
+  local v
+  v=$(mysql -h "${FPBX_DB_HOST:-localhost}" -u "$FPBX_DB_USER" -p"$FPBX_DB_PASS" -N -B \
+        -e "SELECT value FROM \`${FPBX_DB_NAME}\`.freepbx_settings WHERE keyword='CDRDBNAME' LIMIT 1" 2>/dev/null | head -1)
+  [[ -n "$v" && "$v" != "NULL" ]] && FPBX_CDR_NAME="$v"
+  return 0
+}
+
 detect_freepbx() {
   FREEPBX="no"
-  if [[ -r /etc/freepbx.conf ]]; then
-    FREEPBX="yes"
-    local f=/etc/freepbx.conf
-    local u p h cdr
-    if command -v php >/dev/null 2>&1; then
-      u=$(php -r "include '$f'; echo isset(\$amp_conf['AMPDBUSER']) ? \$amp_conf['AMPDBUSER'] : '';" 2>/dev/null)
-      p=$(php -r "include '$f'; echo isset(\$amp_conf['AMPDBPASS']) ? \$amp_conf['AMPDBPASS'] : '';" 2>/dev/null)
-      h=$(php -r "include '$f'; echo isset(\$amp_conf['AMPDBHOST']) ? \$amp_conf['AMPDBHOST'] : '';" 2>/dev/null)
-      cdr=$(php -r "include '$f'; echo !empty(\$amp_conf['CDRDBNAME']) ? \$amp_conf['CDRDBNAME'] : '';" 2>/dev/null)
-    else
-      u=$(grep -o "AMPDBUSER'\][^;]*" "$f" | head -1 | cut -d"'" -f3)
-      p=$(grep -o "AMPDBPASS'\][^;]*" "$f" | head -1 | cut -d"'" -f3)
-      h=$(grep -o "AMPDBHOST'\][^;]*" "$f" | head -1 | cut -d"'" -f3)
-      cdr=$(grep -o "CDRDBNAME'\][^;]*" "$f" | head -1 | cut -d"'" -f3)
-    fi
-    [[ -n "$u" ]] && FPBX_DB_USER="$u"
-    [[ -n "$p" ]] && FPBX_DB_PASS="$p"
-    [[ -n "$h" && "$DB_HOST" == "127.0.0.1" ]] && DB_HOST="${h/localhost/127.0.0.1}"
-    [[ -z "$DB_NAME" && -n "$cdr" ]] && DB_NAME="$cdr"
-    c_ok "обнаружен FreePBX (база CDR: ${DB_NAME:-asteriskcdrdb})"
+  read_freepbx_conf && FREEPBX="yes" || true
+  read_amportal_conf || true
+  [[ -n "$FPBX_DB_USER" ]] && FREEPBX="yes" || true
+  read_cdr_backend_conf || true
+  [[ -n "$FPBX_CDR_NAME" ]] || read_cdrdbname_from_settings || true
+
+  if [[ "$FREEPBX" == "yes" ]]; then
+    [[ -n "$FPBX_DB_HOST" && "$DB_HOST" == "127.0.0.1" ]] && DB_HOST="${FPBX_DB_HOST/localhost/127.0.0.1}"
+    # приоритет: --db-name → CDRDBNAME → cdr_mysql/ODBC → asteriskcdrdb
+    [[ -z "$DB_NAME" && -n "$FPBX_CDR_NAME" ]] && DB_NAME="$FPBX_CDR_NAME"
+    [[ -z "$DB_NAME" && -n "$CDR_DB_NAME" ]] && DB_NAME="$CDR_DB_NAME"
+    c_ok "обнаружен FreePBX (${FPBX_SOURCE:-конфиг АТС}), база CDR: ${DB_NAME:-asteriskcdrdb}"
+  elif [[ -n "$CDR_DB_NAME" ]]; then
+    [[ -z "$DB_NAME" ]] && DB_NAME="$CDR_DB_NAME"
+    [[ -n "$CDR_DB_HOST" && "$DB_HOST" == "127.0.0.1" ]] && DB_HOST="${CDR_DB_HOST/localhost/127.0.0.1}"
+    c_ok "база CDR определена по ${CDR_SOURCE}: ${DB_NAME}"
   fi
   [[ -z "$DB_NAME" ]] && DB_NAME="asteriskcdrdb"
   if [[ -z "$REC_ROOT" ]]; then
@@ -284,6 +381,7 @@ mysql_admin() {
     root)    mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_ROOT_USER" -p"$DB_ROOT_PASS" "$@";;
     socket)  mysql -u "$DB_ROOT_USER" "$@";;
     freepbx) mysql -h "$DB_HOST" -P "$DB_PORT" -u "$FPBX_DB_USER" -p"$FPBX_DB_PASS" "$@";;
+    cdr)     mysql -h "$DB_HOST" -P "$DB_PORT" -u "$CDR_DB_USER" -p"$CDR_DB_PASS" "$@";;
     *)       return 1;;
   esac
 }
@@ -299,6 +397,10 @@ detect_db_admin() {
   if [[ -n "${FPBX_DB_USER:-}" ]]; then
     ADMIN_MODE=freepbx
     mysql_admin -e "SELECT 1" >/dev/null 2>&1 && { c_ok "БД: доступ под учёткой FreePBX (${FPBX_DB_USER})"; return; }
+  fi
+  if [[ -n "${CDR_DB_USER:-}" ]]; then
+    ADMIN_MODE=cdr
+    mysql_admin -e "SELECT 1" >/dev/null 2>&1 && { c_ok "БД: доступ под учёткой CDR (${CDR_DB_USER})"; return; }
   fi
   ADMIN_MODE=""
 }
@@ -593,11 +695,100 @@ CONF
   fi
 }
 
+# ---------------------------------------------------------------- preflight
+# Занятый порт — самая частая мелочь, из-за которой установка ломается уже
+# после копирования файлов. Если порт не задан явно, берём следующий свободный.
+port_busy() {
+  local p="$1"
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${p}\$"
+  elif command -v netstat >/dev/null 2>&1; then
+    netstat -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${p}\$"
+  else
+    return 1
+  fi
+}
+
+pick_port() {
+  port_busy "$PORT" || return 0
+  if [[ "$PORT_EXPLICIT" == "yes" ]]; then
+    c_warn "порт ${PORT} занят — сервис может не запуститься"
+    return 0
+  fi
+  local p
+  for p in $(seq $((PORT + 1)) $((PORT + 20))); do
+    if ! port_busy "$p"; then
+      c_warn "порт ${PORT} занят, берём ${p}"
+      PORT="$p"
+      return 0
+    fi
+  done
+  c_warn "свободный порт рядом с ${PORT} не найден"
+}
+
+# «Что мешает установке» одной командой: --check ничего не меняет в системе
+preflight_report() {
+  echo
+  echo "─── проверка готовности ─────────────────────────────────────"
+  if [[ "$FREEPBX" == "yes" ]]; then
+    c_ok "FreePBX: доступ к БД из ${FPBX_SOURCE:-конфига АТС} (пользователь ${FPBX_DB_USER:-?})"
+  else
+    c_warn "FreePBX не обнаружен — доступ к БД определяется автоматически или задаётся флагами"
+  fi
+
+  detect_db_admin || true
+  if [[ -z "$ADMIN_MODE" ]]; then
+    c_err "нет доступа к MariaDB/MySQL — укажите --db-root-user/--db-root-pass"
+  else
+    c_ok "БД ${DB_NAME} на ${DB_HOST}:${DB_PORT}, режим доступа: ${ADMIN_MODE}"
+    local ver; ver=$(mysql_admin -N -e "SELECT VERSION()" 2>/dev/null | head -1 || true)
+    [[ -n "$ver" ]] && c_info "версия сервера: ${ver}"
+    local t
+    for t in cdr cel queuelog cdr_calls; do
+      if db_has_table "$t"; then
+        local n
+        n=$(mysql_admin -N -e "SELECT table_rows FROM information_schema.tables
+             WHERE table_schema='${DB_NAME}' AND table_name='${t}'" 2>/dev/null | head -1 || true)
+        c_ok "таблица ${t}: есть (~${n:-?} строк)"
+      elif [[ "$t" == "cdr" ]]; then
+        c_err "таблица cdr не найдена в ${DB_NAME} — проверьте --db-name"
+      elif [[ "$t" == "cdr_calls" ]]; then
+        c_info "сводка cdr_calls будет создана при установке"
+      else
+        c_warn "таблица ${t}: нет (раздел работает в урезанном виде)"
+      fi
+    done
+  fi
+
+  resolve_node >/dev/null 2>&1 || true
+  if [[ -n "${NODE_BIN:-}" ]]; then
+    c_ok "Node.js: ${NODE_BIN} ($("$NODE_BIN" -v 2>/dev/null))"
+  else
+    c_warn "подходящего Node.js (>= 16) нет — установщик поставит его сам"
+  fi
+
+  [[ -d "$REC_ROOT" ]] && c_ok "записи разговоров: ${REC_ROOT}" \
+                       || c_warn "каталог записей ${REC_ROOT} не найден — прослушивание будет недоступно"
+  port_busy "$PORT" && c_warn "порт ${PORT} занят (будет выбран следующий свободный)" \
+                    || c_ok "порт ${PORT} свободен"
+  pick_webserver
+  c_ok "веб-сервер: ${WEBSERVER}"
+  c_info "часовой пояс АТС: ${PBX_TZ}"
+  echo "─────────────────────────────────────────────────────────────"
+}
+
 # -------------------------------------------------------------------- main
 need_root
 c_info "CDRisk ${VERSION} — установка в ${PREFIX}"
 detect_os
 detect_freepbx
+
+if [[ "$CHECK_ONLY" == "yes" ]]; then
+  preflight_report
+  exit 0
+fi
+
+pick_port
 install_prereqs
 install_node
 install_files
