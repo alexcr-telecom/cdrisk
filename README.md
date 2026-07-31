@@ -103,6 +103,24 @@ node bin/import-queuelog.js dumps/queue_log*   # только если queue_log
 Каталог `dumps/` в git не попадает (см. `.gitignore`).
 </details>
 
+## Совместимость с разными АТС
+
+Раскладка таблицы `cdr` определяется автоматически (`lib/env.js`), поэтому
+работает и «голый» Asterisk, и FreePBX:
+
+| что | FreePBX / `cdr_mysql` | Asterisk / `cdr_adaptive_odbc` |
+|---|---|---|
+| время начала | `calldate` | `start` (плюс `answer`, `end`) |
+| звонок | `linkedid` | `uniqueid` — до Asterisk 12 `linkedid` нет |
+| порядок плеч | `id` / `sequence` | колонка времени |
+| запись разговора | `recordingfile` | `userfield` (настраивается) |
+| `did`, `cnum`, `cnam` | есть | нет — имя берётся из `clid` |
+| `cel`, `queuelog` | обычно есть | может не быть — разделы деградируют, а не падают |
+
+Определённая раскладка печатается при запуске ETL и в `./install.sh --check`.
+Сравнение идентификаторов приводится к коллации сводки, поэтому таблицы АТС в
+`latin1`/`utf8mb4_general_ci` не ломают отчёты.
+
 ## Пользователи и права
 
 Права хранятся в `cdrisk_users`:

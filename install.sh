@@ -37,6 +37,7 @@ DRY_RUN="no"
 ASSUME_YES="no"
 CHECK_ONLY="no"
 PORT_EXPLICIT="no"
+UPGRADE="no"
 
 # то, что вычитывается из конфигов АТС (см. detect_freepbx)
 FREEPBX="no"
@@ -71,6 +72,8 @@ CDRisk ${VERSION} — установка
                        0 — всю историю; на больших базах это долго)
   --skip-etl           не строить сводку при установке
   --skip-deps          не ставить пакеты (Node.js уже есть)
+  --upgrade            обновить уже установленную копию: только файлы, unit-ы
+                       и миграции схемы; config.json, БД и пользователи не трогаются
   --check              проверить готовность системы и выйти (ничего не менять)
   --dry-run            только показать команды
   -y, --yes            не задавать вопросов
@@ -100,6 +103,7 @@ while [[ $# -gt 0 ]]; do
     --etl-days) ETL_DAYS="$2"; shift 2;;
     --skip-etl) DO_ETL="no"; shift;;
     --skip-deps) DO_DEPS="no"; shift;;
+    --upgrade) UPGRADE="yes"; shift;;
     --check) CHECK_ONLY="yes"; shift;;
     --dry-run) DRY_RUN="yes"; shift;;
     -y|--yes) ASSUME_YES="yes"; shift;;
@@ -743,6 +747,19 @@ preflight_report() {
     c_ok "БД ${DB_NAME} на ${DB_HOST}:${DB_PORT}, режим доступа: ${ADMIN_MODE}"
     local ver; ver=$(mysql_admin -N -e "SELECT VERSION()" 2>/dev/null | head -1 || true)
     [[ -n "$ver" ]] && c_info "версия сервера: ${ver}"
+    # раскладка cdr: FreePBX и голый Asterisk отличаются именами колонок
+    local cols
+    cols=$(mysql_admin -N -B -e "SELECT GROUP_CONCAT(column_name) FROM information_schema.columns
+           WHERE table_schema='${DB_NAME}' AND table_name='cdr'" 2>/dev/null | head -1 || true)
+    if [[ -n "$cols" && "$cols" != "NULL" ]]; then
+      local has_start has_call has_rec
+      [[ ",$cols," == *",calldate,"* ]] && has_start=calldate || has_start=start
+      [[ ",$cols," == *",linkedid,"* ]] && has_call=linkedid || has_call="uniqueid (Asterisk < 12)"
+      if   [[ ",$cols," == *",recordingfile,"* ]]; then has_rec=recordingfile
+      elif [[ ",$cols," == *",userfield,"*     ]]; then has_rec="userfield"
+      else has_rec="нет колонки — записи недоступны"; fi
+      c_ok "раскладка cdr: начало=${has_start}, звонок=${has_call}, запись=${has_rec}"
+    fi
     local t
     for t in cdr cel queuelog cdr_calls; do
       if db_has_table "$t"; then
@@ -785,6 +802,37 @@ detect_freepbx
 
 if [[ "$CHECK_ONLY" == "yes" ]]; then
   preflight_report
+  exit 0
+fi
+
+if [[ "$UPGRADE" == "yes" ]]; then
+  CFG="${PREFIX}/config.json"
+  [[ -f "$CFG" ]] || die "не найден ${CFG} — это не обновление; запустите обычную установку"
+  c_info "обновление ${PREFIX} (config.json, БД и учётные записи не трогаем)"
+
+  install_files
+  resolve_node
+  set_permissions
+  install_systemd
+
+  # ALTER-миграции сводки живут в bin/etl.js — короткий прогон их применит
+  if [[ "$DRY_RUN" == "no" ]]; then
+    sudo -u "$RUN_USER" env HOME=/tmp "$NODE_BIN" "${PREFIX}/bin/etl.js" --days 1 --quiet \
+      || c_warn "миграции/ETL завершились с ошибкой — запустите вручную: ${NODE_BIN} ${PREFIX}/bin/etl.js --days 1"
+    systemctl daemon-reload
+    systemctl restart "${SERVICE}.service"
+    sleep 2
+    if systemctl is-active --quiet "${SERVICE}.service"; then
+      c_ok "сервис ${SERVICE} перезапущен — обновление завершено"
+    else
+      c_err "сервис не запустился — журнал: journalctl -u ${SERVICE} -n 50"
+      exit 1
+    fi
+    [[ -f "${PREFIX}/config.json.new" ]] && \
+      c_warn "появились новые параметры конфигурации: сравните ${PREFIX}/config.json.new"
+  else
+    c_ok "dry-run обновления завершён"
+  fi
   exit 0
 fi
 

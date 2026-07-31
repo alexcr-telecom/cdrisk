@@ -21,7 +21,7 @@ const fs = require('fs');
 const path = require('path');
 const { config, getPool, query, one, ROOT } = require('../lib/db');
 const settings = require('../lib/settings');
-const { peerExpr, fmtLocal } = require('../lib/sql');
+const { peerExpr, fmtLocal, idJoin } = require('../lib/sql');
 const env = require('../lib/env');
 
 const esc = require('mysql2').escape;
@@ -33,16 +33,12 @@ const notLocal = LOCAL_PREFIXES.length
   : '';
 const queueCtx = (config.dialplan.queueContexts || ['ext-queues']).map((c) => `'${c}'`).join(',');
 
-// which cdr column carries the recording file name (settings → recordings.field)
-const RECFIELD = (() => {
-  const f = settings.recordings().field;
-  if (f === 'auto') return "COALESCE(NULLIF(recordingfile,''), NULLIF(userfield,''))";
-  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(f) ? `\`${f}\`` : '`recordingfile`';
-})();
-
 // tie-breaker column when ordering the legs of one call: stock FreePBX cdr
 // has no `id`, only `sequence`
 let ORD = 'id';
+// раскладка сырых таблиц (см. lib/env.js): заполняется в main()
+let S = null;   // cdr
+let CS = null;  // cel
 
 /** nth tab-separated field of the packed "first leg" string */
 const fld = (n) => `SUBSTRING_INDEX(SUBSTRING_INDEX(a.first_leg, '\\t', ${n}), '\\t', -1)`;
@@ -118,12 +114,18 @@ async function ensureSchema(env, createIndexes) {
 /* --------------------------------------------------------------- pass 1 -- */
 /** Aggregates cdr legs into one row per linkedid for [from, to). */
 async function loadCalls(from, to, overlapMinutes) {
+  const START = `\`${S.start}\``;                        // calldate | start
+  const CALLID = `\`${S.callId}\``;                      // linkedid | uniqueid
+  // «главное» плечо: до Asterisk 12 linkedid нет, все плечи звонка равнозначны
+  const MASTER = S.hasLinkedid ? '(uniqueid = linkedid)' : '1';
+  const REC = settings.recordingExpr(S);
+
   const lower = from
-    ? `AND calldate >= DATE_SUB(${esc(from)}, INTERVAL ${overlapMinutes} MINUTE)`
+    ? `AND ${START} >= DATE_SUB(${esc(from)}, INTERVAL ${overlapMinutes} MINUTE)`
     : '';
-  const upper = to ? `AND calldate < ${esc(to)}` : '';
+  const upper = to ? `AND ${START} < ${esc(to)}` : '';
   // legs whose call started before this chunk belong to the previous chunk
-  const having = from ? `HAVING MIN(calldate) >= ${esc(from)}` : '';
+  const having = from ? `HAVING MIN(${START}) >= ${esc(from)}` : '';
 
   const sql = `
 INSERT INTO cdr_calls
@@ -158,8 +160,8 @@ SELECT
   a.legs, a.attempts,
   COALESCE(a.recordingfile, '')                             AS recordingfile
 FROM (
-  SELECT linkedid,
-         MIN(calldate)                                      AS calldate,
+  SELECT ${CALLID}                                          AS linkedid,
+         MIN(${START})                                      AS calldate,
          COUNT(*)                                           AS legs,
          COUNT(DISTINCT dstchannel)                         AS attempts,
          MAX(duration)                                      AS duration,
@@ -168,8 +170,8 @@ FROM (
          MAX(disposition = 'BUSY')                          AS any_busy,
          MAX(disposition = 'FAILED')                        AS any_failed,
          MAX(disposition = 'NO ANSWER')                     AS any_noanswer,
-         MAX(NULLIF(did, ''))                               AS did,
-         MAX(NULLIF(${RECFIELD}, ''))                       AS recordingfile,
+         MAX(NULLIF(${S.opt('did')}, ''))                   AS did,
+         MAX(NULLIF(${REC}, ''))                            AS recordingfile,
          -- очередь: контекст ext-queues либо приложение Queue (у FreePBX
          -- очередные звонки часто идут через from-internal)
          MAX(CASE WHEN dcontext IN (${queueCtx}) THEN dst
@@ -178,8 +180,9 @@ FROM (
          -- originating leg (uniqueid = linkedid, earliest start): packed as
          -- peer \\t src \\t cnum \\t clid \\t dst \\t duration \\t billsec
          SUBSTRING_INDEX(GROUP_CONCAT(
-           CONCAT_WS('\\t', ${peerExpr('channel')}, src, cnum, clid, dst, duration, billsec)
-           ORDER BY (uniqueid = linkedid) DESC, calldate ASC, ${ORD} ASC SEPARATOR '\\n'), '\\n', 1)
+           CONCAT_WS('\\t', ${peerExpr('channel')}, src, ${S.opt('cnum')}, ${S.opt('clid')},
+                     dst, duration, billsec)
+           ORDER BY ${MASTER} DESC, ${START} ASC, ${ORD} ASC SEPARATOR '\\n'), '\\n', 1)
                                                             AS first_leg,
          -- extension that answered, longest talk time first
          SUBSTRING_INDEX(GROUP_CONCAT(
@@ -192,10 +195,10 @@ FROM (
            CASE WHEN dstchannel <> ''
                      AND ${peerExpr('dstchannel')} NOT REGEXP '${EXT_RE}' ${notLocal}
                 THEN ${peerExpr('dstchannel')} END
-           ORDER BY calldate ASC, ${ORD} ASC), ',', 1)      AS out_trunk
+           ORDER BY ${START} ASC, ${ORD} ASC), ',', 1)     AS out_trunk
   FROM cdr
   WHERE 1 = 1 ${lower} ${upper}
-  GROUP BY linkedid
+  GROUP BY ${CALLID}
   ${having}
 ) a
 ON DUPLICATE KEY UPDATE
@@ -224,22 +227,25 @@ async function enrichFromCel(from, to) {
   const jsonStr = (col, key) =>
     `SUBSTRING_INDEX(SUBSTRING_INDEX(${col}, '"${key}":"', -1), '"', 1)`;
 
+  const CELID = `\`${CS.callId}\``;                       // linkedid | uniqueid
+  const CELMASTER = CS.hasLinkedid ? 'uniqueid = linkedid' : '1';
+
   const sql = `
 UPDATE cdr_calls c
 JOIN (
-  SELECT linkedid,
+  SELECT ${idJoin(CELID)}                                                     AS linkedid,
          MIN(eventtime)                                                       AS start_at,
          MAX(eventtime)                                                       AS end_at,
-         MIN(CASE WHEN eventtype = 'BRIDGE_ENTER' AND uniqueid = linkedid
+         MIN(CASE WHEN eventtype = 'BRIDGE_ENTER' AND ${CELMASTER}
                   THEN eventtime END)                                         AS bridge_at,
          SUM(eventtype IN ('ATTENDEDTRANSFER','BLINDTRANSFER'))                AS transfers,
-         MAX(CASE WHEN eventtype = 'HANGUP' AND uniqueid = linkedid
+         MAX(CASE WHEN eventtype = 'HANGUP' AND ${CELMASTER}
                   THEN extra END)                                             AS hup,
-         MAX(CASE WHEN eventtype = 'CHAN_START' AND uniqueid = linkedid
+         MAX(CASE WHEN eventtype = 'CHAN_START' AND ${CELMASTER}
                   THEN channame END)                                          AS master_chan
   FROM cel
   ${where}
-  GROUP BY linkedid
+  GROUP BY ${CELID}
 ) e ON e.linkedid = c.linkedid
 SET c.enddate     = e.end_at,
     c.transfers   = LEAST(127, COALESCE(e.transfers, 0)),
@@ -267,7 +273,7 @@ async function enrichFromQueuelog(from, to) {
   const sql = `
 UPDATE cdr_calls c
 JOIN (
-  SELECT callid,
+  SELECT ${idJoin('callid')} AS callid,
          MAX(CASE WHEN event = 'CONNECT' THEN CAST(data1 AS SIGNED) END)  AS hold,
          MAX(CASE WHEN event = 'ABANDON' THEN CAST(data3 AS SIGNED) END)  AS abandon_wait,
          MAX(CASE WHEN event = 'EXITWITHTIMEOUT' THEN CAST(data3 AS SIGNED) END) AS timeout_wait
@@ -347,9 +353,13 @@ async function main() {
   const quiet = has('--quiet');
 
   const environment = await inspect();
-  ORD = await env.cdrOrderColumn();
+  S = await env.cdrSchema();
+  CS = environment.hasCel ? await env.celSchema() : { columns: [], hasLinkedid: false, callId: 'uniqueid' };
+  ORD = S.order;
   console.log(`[etl] MariaDB/MySQL ${environment.version} · cel: ${environment.hasCel ? 'да' : 'нет'} · ` +
-              `queue_log: ${environment.hasQueuelog ? 'да' : 'нет'} · порядок плеч: ${ORD}`);
+              `queue_log: ${environment.hasQueuelog ? 'да' : 'нет'}`);
+  console.log(`[etl] cdr: ${S.flavour}, начало = ${S.start}, звонок = ${S.callId}` +
+              `${S.hasLinkedid ? '' : ' (linkedid нет — группируем по uniqueid)'}, порядок плеч = ${ORD}`);
   await ensureSchema(environment, createIndexes);
   await query('SET SESSION group_concat_max_len = 1048576');
 
@@ -372,10 +382,10 @@ async function main() {
     }
   }
   if (!since) {
-    const row = await one('SELECT MIN(calldate) AS m FROM cdr');
+    const row = await one(`SELECT MIN(\`${S.start}\`) AS m FROM cdr`);
     since = row && row.m ? String(row.m) : fmtDate(new Date(Date.now() - 30 * 86400000));
   }
-  const endRow = await one('SELECT MAX(calldate) AS m FROM cdr');
+  const endRow = await one(`SELECT MAX(\`${S.start}\`) AS m FROM cdr`);
   const end = until ? parseDate(until) : new Date(new Date(String(endRow.m).replace(' ', 'T')).getTime() + 1000);
 
   // ---- chunked run
