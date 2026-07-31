@@ -10,9 +10,9 @@
 ## Как это устроено
 
 ```
-dumps/*.sql, queue_log*     исходные данные (импортируются в MariaDB)
+asteriskcdrdb (MariaDB АТС)   CDRisk подключается напрямую, импорт не нужен
         │
-        ├── cdr, cel, queuelog        сырые таблицы Asterisk
+        ├── cdr, cel, queuelog        сырые таблицы Asterisk (только чтение)
         │
    bin/etl.js                         сводка: одна строка на звонок (linkedid)
         │
@@ -71,23 +71,37 @@ npm test        # node test/ui-smoke.js
 
 ## Данные
 
+CDRisk подключается **напрямую к рабочей базе `asteriskcdrdb`** (`config.json` →
+`db`) и читает `cdr`, `cel`, `queuelog` как есть. Никакого импорта или
+копирования данных не требуется: единственное, что создаёт приложение, — своя
+сводка `cdr_calls` и служебные таблицы `cdrisk_*`.
+
 ```bash
-# импорт дампов
-mysql asteriskcdrdb < dumps/cdr_3m.sql
-mysql asteriskcdrdb < dumps/cel_3m.sql
-
-# текстовые queue_log (в т.ч. .gz), эпохи переводятся в часовой пояс АТС
-node bin/import-queuelog.js dumps/queue_log*
-
-# сводка
+# сводка по linkedid (её пересчитывает таймер cdrisk-etl каждые 5 минут)
 node bin/etl.js            # инкрементально (последние сутки + запас)
 node bin/etl.js --full     # полный пересчёт
 node bin/etl.js --since 2026-06-01
 ```
 
-Часовой пояс: сервер работает в UTC, а исходная АТС — в `Europe/Moscow`
-(`config.json` → `data.pbxTimezone`). Время в `cdr`/`cel` уже локальное для АТС,
-поэтому queue_log приводится к нему при импорте.
+Часовой пояс: время в `cdr`/`cel` уже локальное для АТС, приложение его не
+переводит. `config.json` → `data.pbxTimezone` нужен только там, где исходные
+данные приходят в epoch — то есть при разборе текстового `queue_log`.
+
+<details>
+<summary>Стенд без доступа к живой АТС</summary>
+
+Если базы АТС рядом нет (демо-стенд, отладка), данные заливаются в
+`asteriskcdrdb` обычным дампом, а текстовый `queue_log` — вспомогательным
+скриптом. К самому приложению это отношения не имеет:
+
+```bash
+mysql asteriskcdrdb < dumps/cdr_3m.sql
+mysql asteriskcdrdb < dumps/cel_3m.sql
+node bin/import-queuelog.js dumps/queue_log*   # только если queue_log текстовый
+```
+
+Каталог `dumps/` в git не попадает (см. `.gitignore`).
+</details>
 
 ## Пользователи и права
 

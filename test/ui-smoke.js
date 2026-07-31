@@ -87,8 +87,8 @@ const FIXTURES = {
   '/meta': {
     range: { mn: '2026-04-30 09:05:10', mx: '2026-07-31 10:43:41', calls: 14580 },
     queues: [{ v: '1004', n: 4883 }], agents: [{ v: '151', n: 693 }],
-    extensions: [{ v: '151', n: 700 }], trunks: [{ v: 'mango', n: 10 }],
-    dids: [{ v: '84951505409', n: 5 }], extNames: { 151: 'Ivan' },
+    extensions: [{ v: '151', n: 700 }], trunks: [{ v: 'trunk1', n: 10 }],
+    dids: [{ v: '74990000002', n: 5 }], extNames: { 151: 'Ivan' },
     causes: { 16: 'normal clearing' }, lastEtl: '2026-07-31T09:32:25.000Z',
     ui: { pageSize: 50 },
   },
@@ -106,15 +106,15 @@ const FIXTURES = {
   '/queuelog': { sla: 20, coverage: { rows_total: 679, mn: '2026-07-28 00:00:02', mx: '2026-07-30 18:13:07' }, queues: [{ queue: '1004', entered: 107, connected: 58, abandoned: 49, timeout: 0, rna: 77, avg_hold: 16, max_hold: 96, avg_talk: 209 }], agents: [{ agent: 'Ivan', connected: 10, rna: 5, cancelled: 1, avg_ring: 12, talksec: 900, avg_ring_to_answer: 8 }], hourly: [] },
   '/calls': {
     page: 1, pageSize: 50, total: 805, totals: { total: 805, talksec: 71000, answered: 598 },
-    rows: [{ linkedid: '1.1', calldate: '2026-07-30 17:13:55', enddate: '2026-07-30 17:17:49', direction: 'in', src: '79101001701', src_name: 'Pavlova', dst: '1004', did: '88312668831', trunk: 'mango_nn', queue: '1004', agent: '151', disposition: 'ANSWERED', duration: 212, billsec: 212, waitsec: 28, legs: 4, attempts: 4, hangupcause: 16, hangup_by: 'system', transfers: 0, recordingfile: 'in-x.wav' }],
+    rows: [{ linkedid: '1.1', calldate: '2026-07-30 17:13:55', enddate: '2026-07-30 17:17:49', direction: 'in', src: '79990000001', src_name: 'Ivanov', dst: '1004', did: '74990000001', trunk: 'trunk1', queue: '1004', agent: '151', disposition: 'ANSWERED', duration: 212, billsec: 212, waitsec: 28, legs: 4, attempts: 4, hangupcause: 16, hangup_by: 'system', transfers: 0, recordingfile: 'in-x.wav' }],
   },
   '/call/1.1': {
-    call: { linkedid: '1.1', calldate: '2026-07-30 17:13:55', enddate: '2026-07-30 17:17:49', direction: 'in', src: '79101001701', src_name: 'Pavlova', dst: '1004', did: '88312668831', trunk: 'mango_nn', queue: '1004', agent: '151', disposition: 'ANSWERED', duration: 212, billsec: 212, waitsec: 28, legs: 4, attempts: 4, hangupcause: 16, hangup_by: 'system', transfers: 0, recordingfile: 'in-x.wav' },
-    legs: [{ id: 1, calldate: '2026-07-30 17:13:55', src: 'x', dst: '153', channel: 'PJSIP/mango_nn-0000c1', dstchannel: 'PJSIP/153-0000c2', lastapp: 'Dial', duration: 20, billsec: 0, disposition: 'NO ANSWER', uniqueid: '1.1' }],
-    events: [{ id: 1, eventtime: '2026-07-30 17:13:55', eventtype: 'CHAN_START', channame: 'PJSIP/mango_nn-0000c1', appname: '', appdata: '' }],
-    queueEvents: [{ time: '2026-07-30 17:13:55', queuename: '1004', agent: 'NONE', event: 'ENTERQUEUE', data1: '', data2: '79101001701', data3: '1' }],
+    call: { linkedid: '1.1', calldate: '2026-07-30 17:13:55', enddate: '2026-07-30 17:17:49', direction: 'in', src: '79990000001', src_name: 'Ivanov', dst: '1004', did: '74990000001', trunk: 'trunk1', queue: '1004', agent: '151', disposition: 'ANSWERED', duration: 212, billsec: 212, waitsec: 28, legs: 4, attempts: 4, hangupcause: 16, hangup_by: 'system', transfers: 0, recordingfile: 'in-x.wav' },
+    legs: [{ id: 1, calldate: '2026-07-30 17:13:55', src: 'x', dst: '153', channel: 'PJSIP/trunk1-0000c1', dstchannel: 'PJSIP/153-0000c2', lastapp: 'Dial', duration: 20, billsec: 0, disposition: 'NO ANSWER', uniqueid: '1.1' }],
+    events: [{ id: 1, eventtime: '2026-07-30 17:13:55', eventtype: 'CHAN_START', channame: 'PJSIP/trunk1-0000c1', appname: '', appdata: '' }],
+    queueEvents: [{ time: '2026-07-30 17:13:55', queuename: '1004', agent: 'NONE', event: 'ENTERQUEUE', data1: '', data2: '79990000001', data3: '1' }],
     timeline: [
-      { channel: 'PJSIP/mango_nn-0000c1', uniqueid: '1.1', start: '2026-07-30 17:13:55', answer: '2026-07-30 17:14:23', end: '2026-07-30 17:17:49', bridges: [{ from: '2026-07-30 17:14:23', to: '2026-07-30 17:17:49' }], apps: [], hangupcause: 16 },
+      { channel: 'PJSIP/trunk1-0000c1', uniqueid: '1.1', start: '2026-07-30 17:13:55', answer: '2026-07-30 17:14:23', end: '2026-07-30 17:17:49', bridges: [{ from: '2026-07-30 17:14:23', to: '2026-07-30 17:17:49' }], apps: [], hangupcause: 16 },
       { channel: 'Local/153@from-queue-000062c0;2', uniqueid: '1.2', start: '2026-07-30 17:13:55', answer: null, end: '2026-07-30 17:14:15', bridges: [], apps: [] },
     ],
   },
@@ -122,8 +122,8 @@ const FIXTURES = {
     page: 1, pageSize: 50, total: 3,
     totals: { total: 3, resolved: 1, unresolved: 2, via_queue: 2, direct: 1 },
     rows: [
-      { linkedid: '2.1', calldate: '2026-07-30 10:00:00', src: '79001234567', src_name: 'Иванов', dst: '1004', did: '8495000', trunk: 'mango', queue: '1004', disposition: 'NO ANSWER', waitsec: 42, duration: 42, attempts: 2, hangupcause: 16, recordingfile: '', callback_at: null, callback_type: '', callback_after: null },
-      { linkedid: '2.2', calldate: '2026-07-30 11:00:00', src: '79007654321', src_name: '', dst: '801', did: '8495001', trunk: 'mango', queue: '', disposition: 'NO ANSWER', waitsec: 12, duration: 12, attempts: 1, hangupcause: 16, recordingfile: '', callback_at: '2026-07-30 11:25:00', callback_type: 'out', callback_after: 25 },
+      { linkedid: '2.1', calldate: '2026-07-30 10:00:00', src: '79001234567', src_name: 'Иванов', dst: '1004', did: '8495000', trunk: 'trunk1', queue: '1004', disposition: 'NO ANSWER', waitsec: 42, duration: 42, attempts: 2, hangupcause: 16, recordingfile: '', callback_at: null, callback_type: '', callback_after: null },
+      { linkedid: '2.2', calldate: '2026-07-30 11:00:00', src: '79007654321', src_name: '', dst: '801', did: '8495001', trunk: 'trunk1', queue: '', disposition: 'NO ANSWER', waitsec: 12, duration: 12, attempts: 1, hangupcause: 16, recordingfile: '', callback_at: '2026-07-30 11:25:00', callback_type: 'out', callback_after: 25 },
     ],
   },
   '/missed/stats': {

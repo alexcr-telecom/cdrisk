@@ -995,7 +995,7 @@
           <div><label>${esc(T('filters.agent'))}</label><input type="text" id="pg-agent" placeholder="151,152"></div>
           <div><label>${esc(T('filters.extension'))}</label><input type="text" id="pg-extension" placeholder="151,152"></div>
           <div><label>${esc(T('filters.queue'))}</label><input type="text" id="pg-queue" placeholder="1003,1004"></div>
-          <div><label>${esc(T('filters.did'))}</label><input type="text" id="pg-did" placeholder="84951505409"></div>
+          <div><label>${esc(T('filters.did'))}</label><input type="text" id="pg-did" placeholder="74990000002"></div>
           <div><label>${esc(T('filters.direction'))}</label>
             <select id="pg-direction">
               <option value="">${esc(T('filters.all'))}</option>
