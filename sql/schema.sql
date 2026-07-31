@@ -23,6 +23,9 @@ CREATE TABLE IF NOT EXISTS `cdr_calls` (
   `hangup_by`     varchar(10)  NOT NULL DEFAULT '',
   `transfers`     tinyint(4)   NOT NULL DEFAULT 0,
   `recordingfile` varchar(255) NOT NULL DEFAULT '',
+  -- перезвон по пропущенному входящему: когда и кто закрыл вопрос
+  `callback_at`   datetime     DEFAULT NULL,
+  `callback_type` varchar(8)   NOT NULL DEFAULT '',  -- out = мы перезвонили, in = клиент дозвонился
   PRIMARY KEY (`linkedid`),
   KEY `calldate` (`calldate`),
   KEY `direction_calldate` (`direction`,`calldate`),
@@ -32,7 +35,9 @@ CREATE TABLE IF NOT EXISTS `cdr_calls` (
   KEY `src` (`src`),
   KEY `dst` (`dst`),
   KEY `did` (`did`),
-  KEY `trunk` (`trunk`)
+  KEY `trunk` (`trunk`),
+  KEY `missed` (`direction`,`disposition`,`calldate`),
+  KEY `callback_at` (`callback_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- bookkeeping for incremental ETL runs

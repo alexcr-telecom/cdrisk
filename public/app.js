@@ -17,6 +17,7 @@
     calls: { page: 1, pageSize: 50, sort: 'calldate', dir: 'desc', total: 0 },
     bucket: 'day',
     sla: 20,
+    missed: { callback: 'no', via: '', page: 1, pageSize: 50, sort: 'calldate', dir: 'desc', bucket: 'day' },
     depth: 0,     // how many in-app steps deep we are (drives the back button)
   };
 
@@ -115,6 +116,7 @@
     filters: { ...State.filters },
     page: State.calls.page,
     bucket: State.bucket,
+    missed: { ...State.missed },
     depth: State.depth,
   });
 
@@ -123,6 +125,10 @@
     q.set('view', state.view);
     for (const [k, v] of Object.entries(state.filters)) if (v) q.set(k, v);
     if (state.page > 1) q.set('page', state.page);
+    if (state.view === 'missed' && state.missed) {
+      if (state.missed.callback) q.set('callback', state.missed.callback);
+      if (state.missed.via) q.set('via', state.missed.via);
+    }
     return `${location.pathname}${location.search}#${q.toString()}`;
   }
 
@@ -149,6 +155,11 @@
       view: VIEWS[q.get('view')] ? q.get('view') : 'dashboard',
       filters,
       page: parseInt(q.get('page'), 10) || 1,
+      missed: {
+        ...State.missed,
+        callback: q.get('callback') === null ? State.missed.callback : q.get('callback'),
+        via: q.get('via') || '',
+      },
       depth: 0,
     };
   }
@@ -159,6 +170,7 @@
     State.filters = { ...State.filters, ...state.filters };
     State.calls.page = state.page || 1;
     if (state.bucket) State.bucket = state.bucket;
+    if (state.missed) State.missed = { ...State.missed, ...state.missed };
     State.depth = state.depth || 0;
     syncFilterInputs();
     showView(State.view);
@@ -1265,11 +1277,201 @@
     };
   }
 
+
+  /* ------------------------------------------------------------ пропущенные */
+
+  const missedQuery = (extra = {}) => filterQuery({
+    callback: State.missed.callback || undefined,
+    via: State.missed.via || undefined,
+    ...extra,
+  });
+
+  const missedStatus = (r) => {
+    if (!r.callback_at) return `<span class="pill failed">${esc(T('missed.status.none'))}</span>`;
+    const mins = Number(r.callback_after) || 0;
+    const t = mins >= 60
+      ? `${Math.floor(mins / 60)} ${T('missed.hours')} ${mins % 60} ${T('missed.min')}`
+      : `${mins} ${T('missed.min')}`;
+    const key = r.callback_type === 'in' ? 'missed.status.in' : 'missed.status.out';
+    return `<span class="pill answered" title="${esc(fmtTime(r.callback_at))}">${esc(T(key, { t }))}</span>`;
+  };
+
+  async function renderMissed() {
+    const host = $('#view-missed');
+    host.innerHTML = `<div class="spinner">${esc(T('common.loading'))}</div>`;
+    const [stats, list] = await Promise.all([
+      api(`/missed/stats?${missedQuery({ bucket: State.missed.bucket })}`),
+      api(`/missed?${missedQuery({
+        page: State.missed.page, pageSize: State.missed.pageSize,
+        sort: State.missed.sort, dir: State.missed.dir,
+      })}`),
+    ]);
+    const k = stats.kpi;
+    const status = Charts.STATUS();
+    const series = Charts.SERIES();
+    const pct = (a, b) => (b ? `${Math.round((a / b) * 100)}%` : '—');
+
+    const opt = (v, label, cur) => `<option value="${esc(v)}"${cur === v ? ' selected' : ''}>${esc(label)}</option>`;
+
+    host.innerHTML = `
+      <div class="grid kpis">
+        ${kpiTile('missed.total', fmtInt(k.total), `${esc(T('missed.via.queue'))}: ${fmtInt(k.via_queue)} · ${esc(T('missed.via.direct'))}: ${fmtInt(k.direct)}`)}
+        ${kpiTile('missed.unresolved', fmtInt(k.unresolved), pct(k.unresolved, k.total))}
+        ${kpiTile('missed.resolved', fmtInt(k.resolved), pct(k.resolved, k.total))}
+        ${kpiTile('missed.calledback', fmtInt(k.called_back), `${esc(T('missed.calledagain'))}: ${fmtInt(k.called_again)}`)}
+        ${kpiTile('missed.avgcb', `${fmtInt(k.avg_callback_min)} ${esc(T('missed.min'))}`, `${esc(T('tbl.asa'))}: ${fmtInt(k.avg_wait)} ${esc(T('common.sec'))}`)}
+        ${kpiTile('missed.uniq', fmtInt(k.uniq_numbers))}
+      </div>
+
+      <div class="card">
+        <h3>${esc(T('missed.title'))}
+          <span class="btn-row">
+            <select class="ctl" id="m-callback">
+              ${opt('', T('missed.filter.callback') + ': ' + T('missed.filter.all'), State.missed.callback)}
+              ${opt('no', T('missed.filter.no'), State.missed.callback)}
+              ${opt('yes', T('missed.filter.yes'), State.missed.callback)}
+            </select>
+            <select class="ctl" id="m-via">
+              ${opt('', T('missed.filter.via') + ': ' + T('missed.filter.all'), State.missed.via)}
+              ${opt('queue', T('missed.via.queue'), State.missed.via)}
+              ${opt('direct', T('missed.via.direct'), State.missed.via)}
+            </select>
+            ${State.user.can_export ? `<button class="btn small" id="m-export">${esc(T('calls.export'))}</button>` : ''}
+          </span>
+        </h3>
+        <div class="sub">${esc(T('missed.hint'))}</div>
+      </div>
+
+      <div class="card">
+        <h3>${esc(T('missed.chart.dynamics'))}
+          <select class="ctl" id="m-bucket">
+            ${['hour', 'day', 'week', 'month'].map((b) => opt(b, T(`bucket.${b}`), State.missed.bucket)).join('')}
+          </select>
+        </h3>
+        <div id="m-chart-dyn"></div>
+        <div class="legend">
+          <span><i class="swatch" style="background:${status.critical}"></i>${esc(T('missed.unresolved'))}</span>
+          <span><i class="swatch" style="background:${status.good}"></i>${esc(T('missed.resolved'))}</span>
+        </div>
+      </div>
+
+      <div class="grid two">
+        <div class="card"><h3>${esc(T('missed.chart.hours'))}</h3><div id="m-chart-hours"></div></div>
+        <div class="card"><h3>${esc(T('missed.chart.queues'))}</h3><div id="m-chart-queues"></div></div>
+      </div>
+
+      ${stats.numbers.length ? `<div class="card">
+        <h3>${esc(T('missed.repeat'))}</h3>
+        <div class="tablewrap"><table class="data">
+          <thead><tr>
+            <th class="no-sort">${esc(T('tbl.number'))}</th><th class="no-sort">${esc(T('tbl.name'))}</th>
+            <th class="no-sort num">${esc(T('missed.tbl.tries'))}</th>
+            <th class="no-sort num">${esc(T('missed.unresolved'))}</th>
+            <th class="no-sort">${esc(T('tbl.last'))}</th>
+          </tr></thead>
+          <tbody>${stats.numbers.map((r) => `<tr class="rowlink" data-number="${esc(r.number)}">
+            <td>${esc(r.number)}</td><td>${esc(r.name || '')}</td>
+            <td class="num">${fmtInt(r.attempts)}</td>
+            <td class="num">${r.unresolved > 0 ? `<b style="color:var(--critical)">${fmtInt(r.unresolved)}</b>` : '0'}</td>
+            <td>${esc(fmtTime(r.last_call))}</td>
+          </tr>`).join('')}</tbody>
+        </table></div>
+      </div>` : ''}
+
+      <div class="card">
+        <h3>${esc(T('nav.missed'))}<span class="hint">${esc(T('calls.found', { n: fmtInt(list.total) }))}</span></h3>
+        <div class="tablewrap"><table class="data" id="missed-table">
+          <thead><tr>
+            <th data-sort="calldate">${esc(T('tbl.time'))}</th>
+            <th data-sort="src">${esc(T('tbl.from'))}</th>
+            <th data-sort="did">${esc(T('tbl.did'))}</th>
+            <th data-sort="queue">${esc(T('missed.tbl.via'))}</th>
+            <th data-sort="waitsec" class="num">${esc(T('tbl.wait'))}</th>
+            <th data-sort="attempts" class="num">${esc(T('missed.tbl.tries'))}</th>
+            <th class="no-sort">${esc(T('tbl.result'))}</th>
+            <th data-sort="callback_at">${esc(T('missed.tbl.status'))}</th>
+          </tr></thead>
+          <tbody>${list.rows.length ? list.rows.map((r) => `<tr class="rowlink" data-id="${esc(r.linkedid)}">
+            <td>${esc(fmtTime(r.calldate))}</td>
+            <td>${esc(r.src_name && r.src_name !== r.src ? `${r.src} · ${r.src_name}` : r.src)}</td>
+            <td>${esc(r.did || '')}</td>
+            <td>${r.queue ? esc(`${T('missed.via.queue')} ${r.queue}`) : esc(T('missed.via.direct'))}</td>
+            <td class="num">${fmtDur(r.waitsec)}</td>
+            <td class="num">${fmtInt(r.attempts)}</td>
+            <td><span class="pill ${dispClass(r.disposition)}">${esc(T(`disp.${r.disposition}`))}</span></td>
+            <td>${missedStatus(r)}</td>
+          </tr>`).join('') : `<tr><td colspan="8" class="empty">${esc(T('missed.none'))}</td></tr>`}</tbody>
+        </table></div>
+        <div class="pager" id="m-pager"></div>
+      </div>`;
+
+    const reload = () => { State.missed.page = 1; syncHistory(); renderMissed(); };
+    $('#m-callback').onchange = (ev) => { State.missed.callback = ev.target.value; reload(); };
+    $('#m-via').onchange = (ev) => { State.missed.via = ev.target.value; reload(); };
+    $('#m-bucket').onchange = (ev) => { State.missed.bucket = ev.target.value; renderMissed(); };
+    const exp = $('#m-export');
+    if (exp) exp.onclick = () => {
+      window.location = `${API}/calls.csv?${missedQuery({ direction: 'in', disposition: 'NO ANSWER,BUSY,FAILED', limit: 20000 })}`;
+    };
+    $$('#view-missed tr[data-id]').forEach((tr) => tr.onclick = () => openCall(tr.dataset.id));
+    $$('#view-missed tr[data-number]').forEach((tr) => tr.onclick = () => {
+      State.filters.search = tr.dataset.number;
+      $('#f-search').value = tr.dataset.number;
+      switchView('calls');
+    });
+    $$('#missed-table th[data-sort]').forEach((th) => th.onclick = () => {
+      if (State.missed.sort === th.dataset.sort) State.missed.dir = State.missed.dir === 'asc' ? 'desc' : 'asc';
+      else { State.missed.sort = th.dataset.sort; State.missed.dir = 'desc'; }
+      renderMissed();
+    });
+
+    const pages = Math.max(1, Math.ceil(list.total / State.missed.pageSize));
+    $('#m-pager').innerHTML =
+      `<button class="btn small" id="mp-prev"${State.missed.page <= 1 ? ' disabled' : ''}>${esc(T('calls.prev'))}</button>
+       <span>${esc(T('calls.page', { page: State.missed.page, pages }))}</span>
+       <button class="btn small" id="mp-next"${State.missed.page >= pages ? ' disabled' : ''}>${esc(T('calls.next'))}</button>`;
+    $('#mp-prev').onclick = () => { State.missed.page--; renderMissed(); };
+    $('#mp-next').onclick = () => { State.missed.page++; renderMissed(); };
+
+    Charts.stackedBars($('#m-chart-dyn'), {
+      rows: stats.byBucket,
+      x: (r) => (State.missed.bucket === 'hour' ? String(r.k).slice(5, 16) : shortDay(r.k)),
+      series: [
+        { key: 'unresolved', label: T('missed.unresolved'), color: status.critical },
+        { key: 'resolved', label: T('missed.resolved'), color: status.good },
+      ],
+      totalLabel: T('tbl.total'), height: 230, formatValue: fmtInt, emptyText: T('common.none'),
+    });
+
+    Charts.stackedBars($('#m-chart-hours'), {
+      rows: stats.byHour.map((r) => ({ ...r, resolved: r.total - r.unresolved })),
+      x: (r) => `${r.hour}`,
+      series: [
+        { key: 'unresolved', label: T('missed.unresolved'), color: status.critical },
+        { key: 'resolved', label: T('missed.resolved'), color: status.good },
+      ],
+      totalLabel: T('tbl.total'), height: 200, formatValue: fmtInt, emptyText: T('common.none'),
+    });
+
+    Charts.barChart($('#m-chart-queues'), {
+      rows: stats.byQueue,
+      label: (r) => (r.k ? `${T('missed.via.queue')} ${r.k}` : T('missed.via.direct')),
+      value: (r) => r.total,
+      color: (r) => (r.unresolved > 0 ? status.serious : series[0]),
+      labelWidth: 150, formatValue: fmtInt, valueLabel: T('missed.total'),
+      tooltip: (r) => `<div class="tt-row"><span class="k">${esc(T('missed.total'))}</span><span class="v">${fmtInt(r.total)}</span></div>` +
+        `<div class="tt-row"><span class="k">${esc(T('missed.unresolved'))}</span><span class="v">${fmtInt(r.unresolved)}</span></div>` +
+        `<div class="tt-row"><span class="k">${esc(T('tbl.asa'))}</span><span class="v">${fmtInt(r.avg_wait)} ${esc(T('common.sec'))}</span></div>`,
+      onClick: (r) => { State.missed.via = r.k ? 'queue' : 'direct'; if (r.k) State.filters.queue = r.k; renderMissed(); },
+      emptyText: T('common.none'),
+    });
+  }
+
   /* ----------------------------------------------------------- navigation */
 
   const VIEWS = {
-    dashboard: renderDashboard, calls: renderCalls, agents: renderAgents,
-    queues: renderQueues, admin: renderAdmin,
+    dashboard: renderDashboard, calls: renderCalls, missed: renderMissed,
+    agents: renderAgents, queues: renderQueues, admin: renderAdmin,
   };
 
   function showView(view) {

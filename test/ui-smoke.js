@@ -62,10 +62,10 @@ const doc = {
 doc.documentElement.setAttribute = (k, v) => { doc.documentElement.attrs[k] = v; };
 
 // element collections the app iterates over
-lists.set('.tab', ['dashboard', 'calls', 'agents', 'queues', 'admin'].map((v) => {
+lists.set('.tab', ['dashboard', 'calls', 'missed', 'agents', 'queues', 'admin'].map((v) => {
   const e = new El('button', `.tab[${v}]`); e.dataset.view = v; return e;
 }));
-lists.set('.view', ['dashboard', 'calls', 'agents', 'queues', 'admin'].map((v) => {
+lists.set('.view', ['dashboard', 'calls', 'missed', 'agents', 'queues', 'admin'].map((v) => {
   const e = new El('section', `#view-${v}`); e.id = `view-${v}`; return e;
 }));
 lists.set('[data-i18n]', []);
@@ -117,6 +117,22 @@ const FIXTURES = {
       { channel: 'PJSIP/mango_nn-0000c1', uniqueid: '1.1', start: '2026-07-30 17:13:55', answer: '2026-07-30 17:14:23', end: '2026-07-30 17:17:49', bridges: [{ from: '2026-07-30 17:14:23', to: '2026-07-30 17:17:49' }], apps: [], hangupcause: 16 },
       { channel: 'Local/153@from-queue-000062c0;2', uniqueid: '1.2', start: '2026-07-30 17:13:55', answer: null, end: '2026-07-30 17:14:15', bridges: [], apps: [] },
     ],
+  },
+  '/missed': {
+    page: 1, pageSize: 50, total: 3,
+    totals: { total: 3, resolved: 1, unresolved: 2, via_queue: 2, direct: 1 },
+    rows: [
+      { linkedid: '2.1', calldate: '2026-07-30 10:00:00', src: '79001234567', src_name: 'Иванов', dst: '1004', did: '8495000', trunk: 'mango', queue: '1004', disposition: 'NO ANSWER', waitsec: 42, duration: 42, attempts: 2, hangupcause: 16, recordingfile: '', callback_at: null, callback_type: '', callback_after: null },
+      { linkedid: '2.2', calldate: '2026-07-30 11:00:00', src: '79007654321', src_name: '', dst: '801', did: '8495001', trunk: 'mango', queue: '', disposition: 'NO ANSWER', waitsec: 12, duration: 12, attempts: 1, hangupcause: 16, recordingfile: '', callback_at: '2026-07-30 11:25:00', callback_type: 'out', callback_after: 25 },
+    ],
+  },
+  '/missed/stats': {
+    kpi: { total: 3, resolved: 1, unresolved: 2, called_back: 1, called_again: 0, via_queue: 2, direct: 1, avg_callback_min: 25, avg_wait: 27, uniq_numbers: 3 },
+    byBucket: [{ k: '2026-07-30', total: 3, unresolved: 2, resolved: 1 }],
+    byHour: [{ hour: 10, total: 2, unresolved: 2 }, { hour: 11, total: 1, unresolved: 0 }],
+    byQueue: [{ k: '1004', total: 2, unresolved: 2, avg_wait: 42 }, { k: '', total: 1, unresolved: 0, avg_wait: 12 }],
+    numbers: [{ tail: '001234567', number: '79001234567', name: 'Иванов', attempts: 2, unresolved: 2, last_call: '2026-07-30 10:00:00' }],
+    bucket: 'day',
   },
   '/recording/1.1/info': { file: 'in-x.wav', available: true, size: 16044, canPlay: true, canDownload: true, canDelete: true },
   '/admin/users': { rows: [{ id: 1, username: 'admin', display_name: 'Admin', role: 'admin', ext_scope: '*', queue_scope: '*', can_play: 1, can_download: 1, can_delete: 1, can_export: 1, restrict_calls: 0, active: 1, last_login: '2026-07-31 09:00:00' }] },
@@ -215,6 +231,7 @@ const flush = async (n = 12) => { for (let i = 0; i < n; i++) await tick(); };
   });
 
   const tabs = lists.get('.tab');
+  const tab = (view) => tabs.find((t) => t.dataset.view === view);
   await guard('tab → calls pushes a step and shows Back', async () => {
     tabs[1].onclick();
     await flush();
@@ -232,19 +249,28 @@ const flush = async (n = 12) => { for (let i = 0; i < n; i++) await tick(); };
   });
 
   await guard('drill-down keeps the previous filters on Back', async () => {
-    tabs[2].onclick();               // agents
+    tab('agents').onclick();
     await flush();
-    tabs[3].onclick();               // queues
+    tab('queues').onclick();
     await flush();
     const before = location.hash;
-    get('#btn-back').onclick();      // back to agents
+    get('#btn-back').onclick();      // назад на «операторов»
     await flush();
     if (location.hash === before) throw new Error('hash unchanged after back');
     if (!location.hash.includes('view=agents')) throw new Error(`hash=${location.hash}`);
   });
 
+  await guard('страница пропущенных рендерится и фильтрует', async () => {
+    tab('missed').onclick();
+    await flush();
+    if (!requests.some((r) => r.includes('/missed?'))) throw new Error('список не запрошен');
+    if (!requests.some((r) => r.includes('/missed/stats'))) throw new Error('статистика не запрошена');
+    if (!requests.some((r) => r.includes('callback=no'))) throw new Error('по умолчанию не отфильтровано «без перезвона»');
+    if (!location.hash.includes('view=missed')) throw new Error(`hash=${location.hash}`);
+  });
+
   await guard('call card opens as its own history step', async () => {
-    tabs[1].onclick();               // calls
+    tab('calls').onclick();
     await flush();
     const depthBefore = historyStack.length;
     callRow.onclick();               // open the card
@@ -264,7 +290,7 @@ const flush = async (n = 12) => { for (let i = 0; i < n; i++) await tick(); };
   });
 
   await guard('admin view renders', async () => {
-    tabs[4].onclick();
+    tab('admin').onclick();
     await flush();
     if (!requests.some((r) => r.includes('/admin/settings/recordings'))) throw new Error('settings not loaded');
     if (!requests.some((r) => r.includes('/admin/queues'))) throw new Error('queue list not loaded');

@@ -42,7 +42,9 @@
     "title": "CDRisk"
   },
   "etl": {
-    "overlapDays": 2
+    "overlapDays": 2,
+    "callbackHours": 72,
+    "numberTailDigits": 9
   },
   "data": {
     "pbxTimezone": "Europe/Moscow"

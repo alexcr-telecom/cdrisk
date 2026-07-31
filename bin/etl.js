@@ -78,6 +78,19 @@ async function ensureSchema(env, createIndexes) {
     .filter(Boolean);
   for (const stmt of statements) await query(stmt);
 
+  // миграции для уже существующих установок (CREATE TABLE IF NOT EXISTS их не добавит)
+  const migrations = [
+    'ALTER TABLE cdr_calls ADD COLUMN `callback_at` datetime DEFAULT NULL',
+    "ALTER TABLE cdr_calls ADD COLUMN `callback_type` varchar(8) NOT NULL DEFAULT ''",
+    'ALTER TABLE cdr_calls ADD INDEX `missed` (`direction`,`disposition`,`calldate`)',
+    'ALTER TABLE cdr_calls ADD INDEX `callback_at` (`callback_at`)',
+  ];
+  for (const sql of migrations) {
+    try { await query(sql); } catch (e) {
+      if (![1060, 1061, 1142, 1044].includes(e.errno)) throw e;   // колонка/индекс уже есть
+    }
+  }
+
   // These indexes speed the ETL up, but on a multi-million row cdr table
   // ALTER TABLE can lock writes for a long time — never do it behind the
   // operator's back, only on explicit --create-indexes.
@@ -268,6 +281,52 @@ WHERE c.queue <> ''`;
   return res.affectedRows;
 }
 
+/* --------------------------------------------------------------- pass 4 -- */
+/**
+ * Пропущенный входящий считается закрытым, если после него по тому же номеру
+ * состоялся разговор: мы перезвонили (исходящий) либо клиент дозвонился сам
+ * (входящий). Номера сравниваем по последним 9 цифрам — формат в CDR гуляет
+ * (+7…, 8…, 0…), а RIGHT() работает одинаково на всех версиях MySQL.
+ */
+async function findCallbacks(from, to, hours, tailDigits) {
+  const range = [];
+  if (from) range.push(`m.calldate >= ${esc(from)}`);
+  if (to) range.push(`m.calldate < ${esc(to)}`);
+  const where = range.length ? `AND ${range.join(' AND ')}` : '';
+
+  // сбрасываем прежний результат в окне — перезвон мог быть отменён пересчётом
+  await query(
+    `UPDATE cdr_calls m SET m.callback_at = NULL, m.callback_type = ''
+     WHERE m.direction = 'in' AND m.disposition <> 'ANSWERED' ${where.replace(/^AND /, 'AND ')}`
+  );
+
+  const sql = `
+UPDATE cdr_calls m
+JOIN (
+  SELECT k.linkedid,
+         MIN(k.calldate) AS cb_at,
+         SUBSTRING_INDEX(GROUP_CONCAT(k.direction ORDER BY k.calldate ASC), ',', 1) AS cb_type
+  FROM (
+    SELECT m2.linkedid, c.calldate, c.direction
+    FROM cdr_calls m2
+    JOIN cdr_calls c
+      ON c.calldate > m2.calldate
+     AND c.calldate <= DATE_ADD(m2.calldate, INTERVAL ${hours} HOUR)
+     AND c.disposition = 'ANSWERED'
+     AND ((c.direction = 'out' AND RIGHT(c.dst, ${tailDigits}) = RIGHT(m2.src, ${tailDigits}))
+       OR (c.direction = 'in'  AND RIGHT(c.src, ${tailDigits}) = RIGHT(m2.src, ${tailDigits})))
+    WHERE m2.direction = 'in' AND m2.disposition <> 'ANSWERED'
+      AND CHAR_LENGTH(m2.src) >= ${tailDigits}
+      ${where.replace(/\bm\./g, 'm2.')}
+  ) k
+  GROUP BY k.linkedid
+) x ON x.linkedid = m.linkedid
+SET m.callback_at = x.cb_at, m.callback_type = x.cb_type`;
+
+  const [res] = await getPool().query(sql);
+  return res.affectedRows;
+}
+
 /* ------------------------------------------------------------------ main */
 
 const fmtDate = fmtLocal;   // в cdr лежит локальное время сервера, не UTC
@@ -281,6 +340,9 @@ async function main() {
   const full = has('--full');
   const createIndexes = has('--create-indexes');
   const chunkDays = Math.max(1, parseInt(val('--chunk-days', '1'), 10));
+  const callbackHours = Math.max(1, parseInt(val('--callback-hours',
+    String((config.etl && config.etl.callbackHours) || 72)), 10));
+  const tailDigits = Math.max(5, parseInt(String((config.etl && config.etl.numberTailDigits) || 9), 10));
   const overlapMin = Math.max(0, parseInt(val('--overlap-minutes', '120'), 10));
   const quiet = has('--quiet');
 
@@ -322,6 +384,7 @@ async function main() {
   let merged = 0;
   let cel = 0;
   let ql = 0;
+  let callbacks = 0;
   let chunks = 0;
 
   while (cursor < end) {
@@ -334,6 +397,7 @@ async function main() {
     merged += n;
     if (environment.hasCel) cel += await enrichFromCel(from, to);
     if (environment.hasQueuelog) ql += await enrichFromQueuelog(from, to);
+    callbacks += await findCallbacks(from, to, callbackHours, tailDigits);
     chunks += 1;
 
     if (!quiet) {
@@ -355,6 +419,7 @@ async function main() {
   console.log(
     `[etl] ${full ? 'полный пересчёт' : `с ${since}`} · чанков: ${chunks} · строк сводки: ${merged}` +
     (environment.hasCel ? ` · cel: ${cel}` : '') + (environment.hasQueuelog ? ` · queue_log: ${ql}` : '') +
+    ` · перезвонов найдено: ${callbacks}` +
     ` · всего звонков: ${total.n} (${total.mn} .. ${total.mx}) за ${Math.round((Date.now() - t0) / 1000)} с`
   );
   await getPool().end();

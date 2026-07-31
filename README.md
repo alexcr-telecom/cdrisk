@@ -2,8 +2,8 @@
 
 Отчёты по звонкам поверх таблиц `cdr`, `cel` и `queuelog` FreePBX/Asterisk:
 дашборд, список звонков с карточкой вызова (плечи CDR + хронология CEL),
-отчёты по операторам и очередям, прослушивание и удаление записей разговоров
-с разграничением прав.
+**пропущенные входящие с отметкой о перезвоне**, отчёты по операторам и
+очередям, прослушивание и удаление записей разговоров с разграничением прав.
 
 Интерфейс двуязычный (RU/EN), тема светлая/тёмная.
 
@@ -179,6 +179,7 @@ node bin/user.js disable operator1
 | `GET /api/heatmap` | матрица «день недели × час» |
 | `GET /api/breakdown?by=direction\|disposition\|queue\|agent\|trunk\|did\|hangupcause\|…` | срезы |
 | `GET /api/agents` · `GET /api/queues` · `GET /api/queuelog` | отчёты |
+| `GET /api/missed` · `GET /api/missed/stats` | пропущенные входящие и их статистика |
 | `GET /api/calls` · `GET /api/calls.csv` | список звонков и выгрузка |
 | `GET /api/call/:linkedid` | карточка: плечи CDR, события CEL, queue_log, хронология |
 | `GET /api/recording/:linkedid[/info]` · `DELETE` | запись разговора |
@@ -188,7 +189,8 @@ node bin/user.js disable operator1
 `from`/`to`, а также `direction`, `disposition`, `queue`, `agent`,
 `extension` (номер в любой роли: оператор, вызывающий или вызываемый),
 `did`, `trunk`, `src`, `dst`, `search`, `minDuration`, `minWait`, `hours=9-19`,
-`weekdays=1,2,3`, `hasRecording=1`, `queued=1`, `transfers=1`.
+`weekdays=1,2,3`, `hasRecording=1`, `queued=1`, `transfers=1`,
+`via=queue|direct` (как пришёл звонок), `callback=yes|no` (был ли перезвон).
 Те же параметры принимает групповое удаление записей.
 
 ## Как считаются метрики
@@ -205,3 +207,10 @@ node bin/user.js disable operator1
   сравнение `hangupsource` с основным каналом.
 * Очереди считаются по CDR (весь период) и отдельно по `queue_log`, если он
   импортирован, — там точные hold time, RINGNOANSWER и отказы.
+* **Пропущенный** — входящий (`direction = in`) без ответа, неважно, пришёл он
+  в очередь или напрямую. Считается закрытым, если в течение
+  `etl.callbackHours` (по умолчанию 72 ч) по тому же номеру состоялся
+  разговор: исходящий (мы перезвонили) или входящий (клиент дозвонился сам).
+  Номера сравниваются по последним `etl.numberTailDigits` цифрам (9), поэтому
+  `+7…`, `8…`, `0…` и `972…` совпадают между собой. Результат хранится в
+  `cdr_calls.callback_at` / `callback_type` и пересчитывается вместе со сводкой.
