@@ -12,7 +12,7 @@
 <!-- ------------------------------------------------------------- sign in -->
 <div id="login" class="login" hidden>
   <form class="login-card" id="login-form">
-    <div class="login-brand"><span class="dot"></span> CDRisk</div>
+    <div class="login-brand"><svg class="mark" viewBox="0 0 48 48" aria-hidden="true"><path d="M24 2C11.8 2 2 10.7 2 21.4c0 6.2 3.3 11.7 8.5 15.2l-2 8.2c-.2.9.8 1.6 1.6 1.1l8.6-5.2c1.7.3 3.5.5 5.3.5 12.2 0 22-8.7 22-19.4S36.2 2 24 2zm8.9 22.6-5.2-1.8 3.2 4.5c.6.8.4 1.9-.4 2.5l-1.4 1c-.8.6-1.9.4-2.5-.4L24 24l-2.6 4.4c-.6.8-1.7 1-2.5.4l-1.4-1c-.8-.6-1-1.7-.4-2.5l3.2-4.5-5.2 1.8c-.9.3-1.9-.2-2.2-1.1l-.5-1.6c-.3-.9.2-1.9 1.1-2.2l5.2-1.7-3.2-4.4c-.6-.8-.4-1.9.4-2.5l1.4-1c.8-.6 1.9-.4 2.5.4L24 13l2.6-4.5c.6-.8 1.7-1 2.5-.4l1.4 1c.8.6 1 1.7.4 2.5l-3.2 4.4 5.2 1.7c.9.3 1.4 1.3 1.1 2.2l-.5 1.6c-.3.9-1.3 1.4-2.2 1.1z"/></svg> CDRisk</div>
     <p class="login-sub" data-i18n="login.sub">Статистика звонков Asterisk</p>
     <label data-i18n="login.user">Пользователь</label>
     <input name="username" autocomplete="username" required autofocus>
@@ -30,7 +30,7 @@
 <!-- ----------------------------------------------------------------- app -->
 <div id="app" hidden>
   <header class="topbar">
-    <div class="brand"><span class="dot"></span> CDRisk</div>
+    <div class="brand"><svg class="mark" viewBox="0 0 48 48" aria-hidden="true"><path d="M24 2C11.8 2 2 10.7 2 21.4c0 6.2 3.3 11.7 8.5 15.2l-2 8.2c-.2.9.8 1.6 1.6 1.1l8.6-5.2c1.7.3 3.5.5 5.3.5 12.2 0 22-8.7 22-19.4S36.2 2 24 2zm8.9 22.6-5.2-1.8 3.2 4.5c.6.8.4 1.9-.4 2.5l-1.4 1c-.8.6-1.9.4-2.5-.4L24 24l-2.6 4.4c-.6.8-1.7 1-2.5.4l-1.4-1c-.8-.6-1-1.7-.4-2.5l3.2-4.5-5.2 1.8c-.9.3-1.9-.2-2.2-1.1l-.5-1.6c-.3-.9.2-1.9 1.1-2.2l5.2-1.7-3.2-4.4c-.6-.8-.4-1.9.4-2.5l1.4-1c.8-.6 1.9-.4 2.5.4L24 13l2.6-4.5c.6-.8 1.7-1 2.5-.4l1.4 1c.8.6 1 1.7.4 2.5l-3.2 4.4 5.2 1.7c.9.3 1.4 1.3 1.1 2.2l-.5 1.6c-.3.9-1.3 1.4-2.2 1.1z"/></svg><b>CDRisk</b><span class="sub">asterisk</span></div>
     <button class="iconbtn back" id="btn-back" hidden>← <span data-i18n="nav.back">Назад</span></button>
     <nav class="tabs" id="tabs">
       <button class="tab active" data-view="dashboard" data-i18n="nav.dashboard">Дашборд</button>
@@ -76,6 +76,7 @@
     </div>
     <button class="btn" id="f-reset" data-i18n="filters.reset">Сбросить</button>
     <span class="meta" id="filter-meta"></span>
+    <div class="range-hint" id="range-hint" hidden></div>
   </section>
 
   <main id="main">

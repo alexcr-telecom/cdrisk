@@ -84,13 +84,24 @@
 
   /* ----------------------------------------------------------------- http */
 
+  let inflight = 0;
+  function busy(on) {
+    inflight = Math.max(0, inflight + (on ? 1 : -1));
+    const mark = document.querySelector('.brand .mark');
+    if (mark) mark.classList.toggle('busy', inflight > 0);
+  }
+
   async function api(path, opts = {}) {
-    const res = await fetch(`${API}${path}`, {
+    busy(true);
+    let res;
+    try {
+      res = await fetch(`${API}${path}`, {
       credentials: 'same-origin',
       headers: opts.body ? { 'Content-Type': 'application/json' } : undefined,
       ...opts,
-      body: opts.body ? JSON.stringify(opts.body) : undefined,
-    });
+        body: opts.body ? JSON.stringify(opts.body) : undefined,
+      });
+    } finally { busy(false); }
     if (res.status === 401) { showLogin(); throw new Error('unauthorised'); }
     const text = await res.text();
     let data = null;
@@ -225,6 +236,54 @@
 
   const RANGES = ['today', 'yesterday', '7d', '30d', '90d', 'mtd', 'all'];
 
+  const isoDay = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+  /** Границы выбранного периода на клиенте — теми же правилами, что на сервере. */
+  function effectiveRange() {
+    const f = State.filters;
+    if (f.from || f.to) return { from: f.from || null, to: f.to || null };
+    const now = new Date();
+    const day0 = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const back = (n) => isoDay(new Date(day0.getTime() - n * 86400000));
+    switch (f.range) {
+      case 'today': return { from: isoDay(day0), to: isoDay(day0) };
+      case 'yesterday': return { from: back(1), to: back(1) };
+      case '7d': return { from: back(6), to: isoDay(day0) };
+      case '30d': return { from: back(29), to: isoDay(day0) };
+      case '90d': return { from: back(89), to: isoDay(day0) };
+      case 'mtd': return { from: isoDay(new Date(now.getFullYear(), now.getMonth(), 1)), to: isoDay(day0) };
+      default: return { from: null, to: null };
+    }
+  }
+
+  /**
+   * Данные в базе могут заканчиваться раньше выбранного периода — например,
+   * когда выгрузка снята неделю назад. Пустой экран в этом случае врёт:
+   * говорим, чем он вызван, и даём кнопку перейти к последним данным.
+   */
+  function renderRangeHint() {
+    const host = $('#range-hint');
+    if (!host || !State.meta || !State.meta.range || !State.meta.range.mx) return;
+    const dataTo = String(State.meta.range.mx).slice(0, 10);
+    const dataFrom = String(State.meta.range.mn).slice(0, 10);
+    const sel = effectiveRange();
+    const gap = (sel.from && sel.from > dataTo) || (sel.to && sel.to < dataFrom);
+    host.hidden = !gap;
+    if (!gap) return;
+    host.innerHTML = `<span>${esc(T('range.nodata', { from: dataFrom, to: dataTo }))}</span>
+      <button class="btn small" id="range-jump">${esc(T('range.jump'))}</button>`;
+    $('#range-jump').onclick = () => {
+      const end = new Date(`${dataTo}T00:00:00`);
+      const start = new Date(end.getTime() - 6 * 86400000);
+      State.filters.from = isoDay(start);
+      State.filters.to = dataTo;
+      State.calls.page = 1;
+      $('#f-from').value = State.filters.from;
+      $('#f-to').value = State.filters.to;
+      renderFilterBar(); syncHistory(); refresh();
+    };
+  }
+
   function renderFilterBar() {
     const presets = $('#range-presets');
     presets.innerHTML = RANGES.map((r) =>
@@ -260,6 +319,7 @@
     }
     $('#f-search').placeholder = T('filters.search');
     $('#f-reset').textContent = T('filters.reset');
+    renderRangeHint();
   }
 
   function bindFilterBar() {
@@ -483,11 +543,11 @@
   /* ---------------------------------------------------------------- calls */
 
   const CALL_COLUMNS = [
-    { key: 'calldate', label: 'tbl.time', sortable: true, render: (r) => esc(fmtTime(r.calldate)) },
+    { key: 'calldate', label: 'tbl.time', sortable: true, mono: true, render: (r) => esc(fmtTime(r.calldate)) },
     { key: 'direction', label: 'tbl.dir', sortable: true, render: (r) => `<span class="dirmark dir-${r.direction}" title="${esc(T(`dir.${r.direction}`))}">${dirMark(r.direction)}</span>` },
-    { key: 'src', label: 'tbl.from', sortable: true, render: (r) => esc(r.src_name && r.src_name !== r.src ? `${r.src} · ${r.src_name}` : r.src) },
-    { key: 'dst', label: 'tbl.to', sortable: true, render: (r) => esc(r.queue ? `${r.dst} (${T('tbl.queue')})` : r.dst) },
-    { key: 'did', label: 'tbl.did', sortable: false, render: (r) => esc(r.did || '') },
+    { key: 'src', label: 'tbl.from', sortable: true, mono: true, render: (r) => esc(r.src_name && r.src_name !== r.src ? `${r.src} · ${r.src_name}` : r.src) },
+    { key: 'dst', label: 'tbl.to', sortable: true, mono: true, render: (r) => esc(r.queue ? `${r.dst} (${T('tbl.queue')})` : r.dst) },
+    { key: 'did', label: 'tbl.did', sortable: false, mono: true, render: (r) => esc(r.did || '') },
     { key: 'agent', label: 'tbl.agent', sortable: true, render: (r) => esc(r.agent ? withName(r.agent) : '') },
     { key: 'disposition', label: 'tbl.result', sortable: true, render: (r) => `<span class="pill ${dispClass(r.disposition)}">${esc(T(`disp.${r.disposition}`))}</span>` },
     { key: 'waitsec', label: 'tbl.wait', sortable: true, num: true, render: (r) => fmtDur(r.waitsec) },
@@ -534,7 +594,7 @@
     const tbody = $('#calls-table tbody');
     tbody.innerHTML = data.rows.length
       ? data.rows.map((r) => `<tr class="rowlink" data-id="${esc(r.linkedid)}">${
-          CALL_COLUMNS.map((c) => `<td class="${c.num ? 'num' : ''}">${c.render(r)}</td>`).join('')}</tr>`).join('')
+          CALL_COLUMNS.map((c) => `<td class="${c.num ? 'num' : ''}${c.mono ? ' mono' : ''}">${c.render(r)}</td>`).join('')}</tr>`).join('')
       : `<tr><td colspan="${CALL_COLUMNS.length}" class="empty">${esc(T('calls.none'))}</td></tr>`;
     $$('#calls-table tbody tr[data-id]').forEach((tr) => tr.onclick = () => openCall(tr.dataset.id));
 

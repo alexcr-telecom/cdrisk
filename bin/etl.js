@@ -243,10 +243,14 @@ ON DUPLICATE KEY UPDATE
 
 /* --------------------------------------------------------------- pass 2 -- */
 /** CEL gives the exact ring/talk boundaries, hangup cause and transfers. */
-async function enrichFromCel(from, to) {
+async function enrichFromCel(from, to, overlapMinutes = 120) {
+  // Звонок заканчивается позже, чем начался последний звонок чанка: без запаса
+  // сверху HANGUP и CHAN_END остаются за границей окна, и у хвоста данных
+  // пропадают время окончания, причина отбоя и время ожидания.
+  const tail = Math.max(overlapMinutes, 12 * 60);
   const cond = [];
-  if (from) cond.push(`eventtime >= ${esc(from)}`);
-  if (to) cond.push(`eventtime < ${esc(to)}`);
+  if (from) cond.push(`eventtime >= DATE_SUB(${esc(from)}, INTERVAL ${overlapMinutes} MINUTE)`);
+  if (to) cond.push(`eventtime < DATE_ADD(${esc(to)}, INTERVAL ${tail} MINUTE)`);
   const where = cond.length ? `WHERE ${cond.join(' AND ')}` : '';
 
   // JSON parsed with string functions — MariaDB 5.5 has no JSON_VALUE
@@ -292,10 +296,11 @@ SET c.enddate     = e.end_at,
 
 /* --------------------------------------------------------------- pass 3 -- */
 /** queue_log carries the real hold time — better than anything cdr can give. */
-async function enrichFromQueuelog(from, to) {
+async function enrichFromQueuelog(from, to, overlapMinutes = 120) {
+  const tail = Math.max(overlapMinutes, 12 * 60);
   const cond = [];
-  if (from) cond.push(`time >= ${esc(from)}`);
-  if (to) cond.push(`time < ${esc(to)}`);
+  if (from) cond.push(`time >= DATE_SUB(${esc(from)}, INTERVAL ${overlapMinutes} MINUTE)`);
+  if (to) cond.push(`time < DATE_ADD(${esc(to)}, INTERVAL ${tail} MINUTE)`);
   const where = cond.length ? `WHERE ${cond.join(' AND ')}` : '';
 
   const sql = `
@@ -603,6 +608,18 @@ async function loadConferences(from, to, overlapMinutes, hasCel, gapSeconds) {
 const fmtDate = fmtLocal;   // в cdr лежит локальное время сервера, не UTC
 const parseDate = (s) => new Date(String(s).replace(' ', 'T') + (s.length <= 10 ? 'T00:00:00' : ''));
 
+/**
+ * Пересчёт запускается и по таймеру, и руками. Два процесса, обновляющие
+ * cdr_calls одновременно, дают дедлок на InnoDB, поэтому берём блокировку в
+ * самой БД: она снимается вместе с соединением, даже если процесс убили.
+ */
+async function acquireLock() {
+  const conn = await getPool().getConnection();
+  const [[row]] = await conn.query("SELECT GET_LOCK('cdrisk_etl', 0) AS got");
+  if (!row || Number(row.got) !== 1) { conn.release(); return null; }
+  return conn;                       // держим соединение до конца процесса
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const has = (f) => args.includes(f);
@@ -619,6 +636,13 @@ async function main() {
   const confGap = Math.max(0, parseInt(val('--conference-gap',
     String((config.etl && config.etl.conferenceGapSeconds) || 60)), 10));
   const quiet = has('--quiet');
+
+  const lock = await acquireLock();
+  if (!lock) {
+    console.log('[etl] другой пересчёт уже идёт — выходим (это нормально при работе таймера)');
+    await getPool().end();
+    return;
+  }
 
   const environment = await inspect();
   S = await env.cdrSchema();
@@ -677,8 +701,8 @@ async function main() {
 
     const n = await loadCalls(from, to, overlapMin);
     merged += n;
-    if (environment.hasCel) cel += await enrichFromCel(from, to);
-    if (environment.hasQueuelog) ql += await enrichFromQueuelog(from, to);
+    if (environment.hasCel) cel += await enrichFromCel(from, to, overlapMin);
+    if (environment.hasQueuelog) ql += await enrichFromQueuelog(from, to, overlapMin);
     callbacks += await findCallbacks(from, to, callbackHours, tailDigits);
     const c = await loadConferences(from, to, overlapMin, environment.hasCel, confGap);
     confs += c.sessions; confMembers += c.members;

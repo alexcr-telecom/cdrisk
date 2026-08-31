@@ -27,6 +27,8 @@ window.I18N = {
     'menu.scope.all': 'Доступ ко всем номерам',
     'menu.scope.some': 'Доступные номера: {list}',
 
+    'range.nodata': 'В выбранном периоде данных нет: звонки в базе с {from} по {to}.',
+    'range.jump': 'Показать последние данные',
     'range.today': 'Сегодня', 'range.yesterday': 'Вчера', 'range.7d': '7 дней',
     'range.30d': '30 дней', 'range.90d': '90 дней', 'range.mtd': 'С начала месяца', 'range.all': 'Всё время',
     'filters.reset': 'Сбросить', 'filters.direction': 'Направление', 'filters.disposition': 'Результат',
@@ -196,6 +198,8 @@ window.I18N = {
     'menu.scope.all': 'Access to all extensions',
     'menu.scope.some': 'Allowed extensions: {list}',
 
+    'range.nodata': 'No data in the selected period: the database holds calls from {from} to {to}.',
+    'range.jump': 'Show the latest data',
     'range.today': 'Today', 'range.yesterday': 'Yesterday', 'range.7d': '7 days',
     'range.30d': '30 days', 'range.90d': '90 days', 'range.mtd': 'Month to date', 'range.all': 'All time',
     'filters.reset': 'Reset', 'filters.direction': 'Direction', 'filters.disposition': 'Result',
