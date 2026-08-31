@@ -62,10 +62,10 @@ const doc = {
 doc.documentElement.setAttribute = (k, v) => { doc.documentElement.attrs[k] = v; };
 
 // element collections the app iterates over
-lists.set('.tab', ['dashboard', 'calls', 'missed', 'agents', 'queues', 'admin'].map((v) => {
+lists.set('.tab', ['dashboard', 'calls', 'missed', 'agents', 'queues', 'conferences', 'admin'].map((v) => {
   const e = new El('button', `.tab[${v}]`); e.dataset.view = v; return e;
 }));
-lists.set('.view', ['dashboard', 'calls', 'missed', 'agents', 'queues', 'admin'].map((v) => {
+lists.set('.view', ['dashboard', 'calls', 'missed', 'agents', 'queues', 'conferences', 'admin'].map((v) => {
   const e = new El('section', `#view-${v}`); e.id = `view-${v}`; return e;
 }));
 lists.set('[data-i18n]', []);
@@ -74,6 +74,9 @@ lists.set('.admin-only', [new El('button', '.admin-only')]);
 // one clickable call row so the card can be opened
 const callRow = new El('tr', 'call-row'); callRow.dataset.id = '1.1';
 lists.set('#calls-table tbody tr[data-id]', [callRow]);
+// одна кликабельная строка конференции — чтобы открыть её карточку
+const confRow = new El('tr', 'conf-row'); confRow.dataset.id = 'b-1';
+lists.set('#conf-table tbody tr[data-id]', [confRow]);
 
 /* ------------------------------------------------------------- fixtures -- */
 const USER = {
@@ -89,6 +92,7 @@ const FIXTURES = {
     queues: [{ v: '1004', n: 4883 }], agents: [{ v: '151', n: 693 }],
     extensions: [{ v: '151', n: 700 }], trunks: [{ v: 'trunk1', n: 10 }],
     dids: [{ v: '74990000002', n: 5 }], extNames: { 151: 'Ivan' },
+    rooms: [{ v: 'room101', n: 2 }, { v: 'room202', n: 1 }], hasConferences: true,
     causes: { 16: 'normal clearing' }, lastEtl: '2026-07-31T09:32:25.000Z',
     ui: { pageSize: 50 },
   },
@@ -135,6 +139,31 @@ const FIXTURES = {
     bucket: 'day',
   },
   '/recording/1.1/info': { file: 'in-x.wav', available: true, size: 16044, canPlay: true, canDownload: true, canDelete: true },
+  '/conferences': {
+    page: 1, pageSize: 50, total: 2,
+    totals: { total: 2, totalsec: 2400, talksec: 5220, members: 5, recorded: 1 },
+    rows: [
+      { id: 'b-1', room: 'room101', exten: '555', started: '2026-07-30 11:26:40', ended: '2026-07-30 11:56:40', duration: 1800, members: 3, peak: 3, talksec: 4080, internal: 2, external: 1, recordingfile: 'room_555_101-1785400000.wav', source: 'cel', memberlist: '101:101:Ekaterina|102:102:Sergey|trunk1:79990000005:' },
+      { id: 'b-2', room: 'room202', exten: '556', started: '2026-07-30 12:56:40', ended: null, duration: 600, members: 2, peak: 2, talksec: 1140, internal: 2, external: 0, recordingfile: '', source: 'cdr', memberlist: '104:104:Pavel|105:105:Olga' },
+    ],
+  },
+  '/conferences/stats': {
+    bucket: 'day',
+    kpi: { sessions: 2, members: 5, talksec: 5220, totalsec: 2400, avg_duration: 1200, avg_members: 2.5, max_peak: 3, longest: 1800, recorded: 1, rooms: 2, external: 1 },
+    series: [{ k: '2026-07-30', sessions: 2, members: 5, talksec: 5220, totalsec: 2400 }],
+    rooms: [{ k: 'room101', sessions: 1, talksec: 4080, members: 3, avg_duration: 1800, last_at: '2026-07-30 11:26:40' }],
+    sizes: [{ k: '3', sessions: 1 }, { k: '2', sessions: 1 }],
+    people: [{ k: '101', name: 'Ekaterina', sessions: 1, seconds: 1800, internal: 1 }],
+  },
+  '/conference/b-1': {
+    conference: { id: 'b-1', room: 'room101', exten: '555', started: '2026-07-30 11:26:40', ended: '2026-07-30 11:56:40', duration: 1800, members: 3, peak: 3, talksec: 4080, internal: 2, external: 1, recordingfile: 'room_555_101-1785400000.wav', source: 'cel' },
+    members: [
+      { linkedid: '3.1', channel: 'PJSIP/101-1', peer: '101', num: '101', name: 'Ekaterina', joined: '2026-07-30 11:26:40', leftat: '2026-07-30 11:56:40', seconds: 1800, internal: 1 },
+      { linkedid: '3.2', channel: 'PJSIP/trunk1-1', peer: 'trunk1', num: '79990000005', name: '', joined: '2026-07-30 11:31:40', leftat: null, seconds: 600, internal: 0 },
+    ],
+    calls: [{ linkedid: '3.1', calldate: '2026-07-30 11:26:36', direction: 'internal', src: '101', src_name: 'Ekaterina', dst: '555', disposition: 'ANSWERED', billsec: 1800 }],
+  },
+  '/conf-recording/b-1/info': { file: 'room_555_101-1785400000.wav', available: true, size: 716800, canPlay: true, canDownload: true, canDelete: true },
   '/admin/users': { rows: [{ id: 1, username: 'admin', display_name: 'Admin', role: 'admin', ext_scope: '*', queue_scope: '*', can_play: 1, can_download: 1, can_delete: 1, can_export: 1, restrict_calls: 0, active: 1, last_login: '2026-07-31 09:00:00' }] },
   '/admin/audit': { rows: [{ id: 1, at: '2026-07-31 09:00:00', username: 'admin', action: 'login', target: 'admin', detail: null, ip: '127.0.0.1' }] },
   '/admin/settings/recordings': {
@@ -267,6 +296,43 @@ const flush = async (n = 12) => { for (let i = 0; i < n; i++) await tick(); };
     if (!requests.some((r) => r.includes('/missed/stats'))) throw new Error('статистика не запрошена');
     if (!requests.some((r) => r.includes('callback=no'))) throw new Error('по умолчанию не отфильтровано «без перезвона»');
     if (!location.hash.includes('view=missed')) throw new Error(`hash=${location.hash}`);
+  });
+
+  await guard('раздел конференций рендерится', async () => {
+    tab('conferences').onclick();
+    await flush();
+    if (!requests.some((r) => r.includes('/conferences?'))) throw new Error('список не запрошен');
+    if (!requests.some((r) => r.includes('/conferences/stats'))) throw new Error('статистика не запрошена');
+    if (!location.hash.includes('view=conferences')) throw new Error(`hash=${location.hash}`);
+    const html = get('#view-conferences').innerHTML;
+    for (const need of ['room101', 'room202', 'Ekaterina']) {
+      if (!html.includes(need)) throw new Error(`в таблице нет «${need}»`);
+    }
+    // на этом разделе фильтры звонков скрыты, зато есть выбор комнаты
+    if (get('#f-room').hidden !== false) throw new Error('селект комнаты скрыт');
+    if (get('#f-direction').hidden !== true) throw new Error('фильтр направления не скрыт');
+  });
+
+  await guard('карточка конференции открывается и показывает участников', async () => {
+    confRow.onclick();
+    await flush();
+    if (!requests.some((r) => r.includes('/conference/b-1'))) throw new Error('карточка не запрошена');
+    // тело модалки заполняется через $('.modal-body', root) — в заглушке это
+    // общий элемент по селектору, как и в остальных проверках карточек
+    const html = get('.modal-body').innerHTML + get('#modal-root').children.slice(-1)[0].innerHTML;
+    if (!html.includes('Ekaterina')) throw new Error('нет участника');
+    if (!html.includes('79990000005')) throw new Error('нет внешнего участника');
+    if (!requests.some((r) => r.includes('/conf-recording/b-1/info'))) throw new Error('запись не запрошена');
+    get('#btn-back').onclick();
+    await flush();
+  });
+
+  await guard('фильтр по комнате уходит в запрос', async () => {
+    const sel = get('#f-room');
+    sel.value = 'room202';
+    sel.onchange({ target: sel });
+    await flush();
+    if (!requests.some((r) => r.includes('room=room202'))) throw new Error('комната не попала в запрос');
   });
 
   await guard('call card opens as its own history step', async () => {

@@ -30,6 +30,14 @@
       ".WAV",
       ".gsm",
       ".ogg"
+    ],
+    "conferencePaths": [
+      "{root}/{Y}/{m}/{d}/confbridge-{room}-*",
+      "{root}/confbridge-{room}-*",
+      "{root}/{Y}/{m}/{d}/room_{exten}_*",
+      "{root}/room_{exten}_*",
+      "{root}/{Y}/{m}/{d}/*{room}*",
+      "{root}/*{room}*"
     ]
   },
   "admin": {
@@ -44,7 +52,8 @@
   "etl": {
     "overlapDays": 2,
     "callbackHours": 72,
-    "numberTailDigits": 9
+    "numberTailDigits": 9,
+    "conferenceGapSeconds": 60
   },
   "data": {
     "pbxTimezone": "Europe/Moscow"

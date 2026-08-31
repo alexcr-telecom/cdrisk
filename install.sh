@@ -9,8 +9,11 @@
 #
 set -euo pipefail
 
-VERSION="1.0.0"
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# единственный источник версии — package.json (его же читает bin/package.sh)
+VERSION=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+            "${SRC_DIR}/package.json" 2>/dev/null | head -1)
+VERSION="${VERSION:-1.0.0}"
 
 # ------------------------------------------------------------------ defaults
 PREFIX="/opt/cdrisk"
@@ -38,6 +41,14 @@ ASSUME_YES="no"
 CHECK_ONLY="no"
 PORT_EXPLICIT="no"
 UPGRADE="no"
+NODE_WANT=""            # ветка Node.js; пусто — выбирается автоматически
+
+# Ветки Node.js: минимальная, на которой работает приложение, и та, что ставим
+# по умолчанию. NODE_EOL — ветки, снятые с поддержки (обновляйте при релизе).
+NODE_MIN=16
+NODE_DEFAULT=22         # LTS, поддержка до апреля 2027
+NODE_LEGACY=16          # последняя ветка для glibc < 2.28 (CentOS 7, Ubuntu 18.04)
+NODE_EOL="16 17 18 19 20 21 23"
 
 # то, что вычитывается из конфигов АТС (см. detect_freepbx)
 FREEPBX="no"
@@ -72,6 +83,8 @@ CDRisk ${VERSION} — установка
                        0 — всю историю; на больших базах это долго)
   --skip-etl           не строить сводку при установке
   --skip-deps          не ставить пакеты (Node.js уже есть)
+  --node-version N     ветка Node.js для установки (по умолчанию ${NODE_DEFAULT},
+                       для систем с glibc < 2.28 — ${NODE_LEGACY})
   --upgrade            обновить уже установленную копию: только файлы, unit-ы
                        и миграции схемы; config.json, БД и пользователи не трогаются
   --check              проверить готовность системы и выйти (ничего не менять)
@@ -103,6 +116,7 @@ while [[ $# -gt 0 ]]; do
     --etl-days) ETL_DAYS="$2"; shift 2;;
     --skip-etl) DO_ETL="no"; shift;;
     --skip-deps) DO_DEPS="no"; shift;;
+    --node-version) NODE_WANT="$2"; shift 2;;
     --upgrade) UPGRADE="yes"; shift;;
     --check) CHECK_ONLY="yes"; shift;;
     --dry-run) DRY_RUN="yes"; shift;;
@@ -143,8 +157,10 @@ detect_os() {
     die "неподдерживаемый дистрибутив: $OS_ID $OS_VER"
   if [[ "$OS_FAMILY" == "rhel" ]]; then
     PKG=$(command -v dnf >/dev/null 2>&1 && echo dnf || echo yum)
+    NODESOURCE="rpm"
   else
     PKG="apt-get"
+    NODESOURCE="deb"
   fi
   c_ok "система: $OS_ID $OS_VER (${OS_FAMILY}, $PKG)"
 }
@@ -286,10 +302,32 @@ detect_freepbx() {
 NODE_BIN=""
 
 node_major_of() { "$1" -p "process.versions.node.split('.')[0]" 2>/dev/null || echo 0; }
+
+# Node 18+ требует glibc >= 2.28: на CentOS 7 (2.17) и Ubuntu 18.04 (2.27)
+# ставится только ветка ${NODE_LEGACY}, свежие туда физически не устанавливаются.
+glibc_ver() { ldd --version 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+' | head -1; }
+glibc_at_least_228() {
+  local v; v=$(glibc_ver)
+  [[ -z "$v" ]] && return 0                      # не определили — считаем современной
+  local maj="${v%%.*}" min="${v##*.}"
+  (( maj > 2 || (maj == 2 && min >= 28) ))
+}
+
+# Ветка, которую ставим: --node-version → glibc → значение по умолчанию
+node_branch() {
+  if [[ -n "$NODE_WANT" ]]; then echo "$NODE_WANT"; return; fi
+  if glibc_at_least_228; then echo "$NODE_DEFAULT"; else echo "$NODE_LEGACY"; fi
+}
+
+node_branch_eol() {
+  local m="$1" e
+  for e in $NODE_EOL; do [[ "$m" == "$e" ]] && return 0; done
+  return 1
+}
 usable_by_run_user() { sudo -u "$RUN_USER" test -x "$1" 2>/dev/null; }
 
 # Node в PATH у root и у сервисного пользователя может быть разным (nvm, SCL,
-# старый /usr/bin/node из пакетов FreePBX). Ищем интерпретатор >= 16, который
+# старый /usr/bin/node из пакетов FreePBX). Ищем интерпретатор >= NODE_MIN, который
 # реально сможет запустить сервис; если такой есть, но лежит в /root — копируем
 # его в ${PREFIX}/runtime, ничего не меняя в системе.
 resolve_node() {
@@ -303,7 +341,7 @@ resolve_node() {
 
   for n in "${cands[@]}"; do
     [[ -x "$n" ]] || continue
-    [[ "$(node_major_of "$n")" -ge 16 ]] || continue
+    [[ "$(node_major_of "$n")" -ge "$NODE_MIN" ]] || continue
     if usable_by_run_user "$n"; then
       NODE_BIN="$n"
       c_ok "Node.js $("$n" -v) → ${NODE_BIN}"
@@ -313,7 +351,7 @@ resolve_node() {
 
   for n in "${cands[@]}"; do
     [[ -x "$n" ]] || continue
-    [[ "$(node_major_of "$n")" -ge 16 ]] || continue
+    [[ "$(node_major_of "$n")" -ge "$NODE_MIN" ]] || continue
     dist="$(dirname "$(dirname "$n")")"
     c_info "Node.js $("$n" -v) недоступен пользователю ${RUN_USER} — копирую среду в ${PREFIX}/runtime"
     run "mkdir -p '${PREFIX}/runtime'"
@@ -323,7 +361,7 @@ resolve_node() {
     return
   done
 
-  die "не найден Node.js >= 16, доступный пользователю ${RUN_USER}"
+  die "не найден Node.js >= ${NODE_MIN}, доступный пользователю ${RUN_USER}"
 }
 
 node_major() { command -v node >/dev/null 2>&1 && node -p "process.versions.node.split('.')[0]" 2>/dev/null || echo 0; }
@@ -332,36 +370,46 @@ install_node() {
   local have; have=$(node_major)
   local sysver=0
   [[ -x /usr/bin/node ]] && sysver=$(node_major_of /usr/bin/node) || true
-  if [[ "$have" -ge 16 || "$sysver" -ge 16 ]]; then
-    c_ok "Node.js $( [[ "$have" -ge 16 ]] && node -v || /usr/bin/node -v ) уже установлен"
+  local best="$have"; [[ "$sysver" -gt "$best" ]] && best="$sysver"
+  if [[ "$best" -ge "$NODE_MIN" ]]; then
+    c_ok "Node.js $( [[ "$have" -ge "$NODE_MIN" ]] && node -v || /usr/bin/node -v ) уже установлен"
+    # приложение работает, но ветка без обновлений безопасности — предупреждаем,
+    # ничего не переустанавливая: обновление Node на боевой АТС решает владелец
+    if node_branch_eol "$best"; then
+      c_warn "ветка Node.js ${best}.x снята с поддержки — обновите до ${NODE_DEFAULT}.x:"
+      c_warn "  curl -fsSL https://${NODESOURCE}.nodesource.com/setup_${NODE_DEFAULT}.x | bash - && ${PKG} install -y nodejs"
+    fi
     return
   fi
-  [[ "$DO_DEPS" == "yes" ]] || die "нужен Node.js >= 16 (установка пакетов отключена)"
+  [[ "$DO_DEPS" == "yes" ]] || die "нужен Node.js >= ${NODE_MIN} (установка пакетов отключена)"
 
-  # CentOS 7 — glibc 2.17, последняя поддерживаемая ветка Node 16
-  local want=18
-  [[ "$OS_FAMILY" == "rhel" && "$OS_MAJOR" == "7" ]] && want=16
-  [[ "$OS_ID" == "ubuntu" && "$OS_MAJOR" == "18" ]] && want=16
+  local want; want=$(node_branch)
+  if ! glibc_at_least_228 && [[ "$want" != "$NODE_LEGACY" ]]; then
+    c_warn "glibc $(glibc_ver) < 2.28 — Node ${want}.x здесь не запустится, ставим ${NODE_LEGACY}.x"
+    want="$NODE_LEGACY"
+  fi
   c_info "ставим Node.js ${want}.x"
+  node_branch_eol "$want" && \
+    c_warn "ветка ${want}.x уже без обновлений безопасности — новее эта система не поддерживает"
 
   if [[ "$OS_FAMILY" == "rhel" ]]; then
     if [[ "$OS_MAJOR" -ge 8 ]] && $PKG -y module reset nodejs >/dev/null 2>&1; then
       run "$PKG -y module enable nodejs:${want}" || true
       run "$PKG -y install nodejs" || true
     fi
-    if [[ "$(node_major)" -lt 16 ]]; then
+    if [[ "$(node_major)" -lt "$NODE_MIN" ]]; then
       run "curl -fsSL https://rpm.nodesource.com/setup_${want}.x | bash -"
       run "$PKG -y install nodejs"
     fi
   else
     run "$PKG update -qq" || true
-    if [[ "$(node_major)" -lt 16 ]]; then
+    if [[ "$(node_major)" -lt "$NODE_MIN" ]]; then
       run "curl -fsSL https://deb.nodesource.com/setup_${want}.x | bash -"
       run "DEBIAN_FRONTEND=noninteractive $PKG install -y nodejs"
     fi
   fi
   [[ "$DRY_RUN" == "yes" ]] && return
-  [[ "$(node_major)" -ge 16 ]] || die "не удалось установить Node.js >= 16"
+  [[ "$(node_major)" -ge "$NODE_MIN" ]] || die "не удалось установить Node.js >= ${NODE_MIN}"
   c_ok "Node.js $(node -v)"
 }
 
@@ -471,7 +519,7 @@ setup_database() {
     mysql_admin -e "GRANT USAGE ON *.* TO ${host_part} IDENTIFIED BY '${DB_PASS}';"
   fi
 
-  local own="cdr_calls cdr_calls_state cdrisk_users cdrisk_sessions cdrisk_audit"
+  local own="cdr_calls cdr_calls_state cdr_conferences cdr_conf_members cdrisk_users cdrisk_sessions cdrisk_audit"
   {
     echo "GRANT SELECT ON \`${DB_NAME}\`.* TO ${host_part};"
     for t in $own; do
@@ -779,10 +827,16 @@ preflight_report() {
 
   resolve_node >/dev/null 2>&1 || true
   if [[ -n "${NODE_BIN:-}" ]]; then
-    c_ok "Node.js: ${NODE_BIN} ($("$NODE_BIN" -v 2>/dev/null))"
+    local nmaj; nmaj=$(node_major_of "$NODE_BIN")
+    if node_branch_eol "$nmaj"; then
+      c_warn "Node.js $("$NODE_BIN" -v 2>/dev/null) — ветка снята с поддержки, рекомендуется ${NODE_DEFAULT}.x"
+    else
+      c_ok "Node.js: ${NODE_BIN} ($("$NODE_BIN" -v 2>/dev/null))"
+    fi
   else
-    c_warn "подходящего Node.js (>= 16) нет — установщик поставит его сам"
+    c_warn "подходящего Node.js (>= ${NODE_MIN}) нет — установщик поставит $(node_branch).x"
   fi
+  glibc_at_least_228 || c_info "glibc $(glibc_ver) — доступна только ветка Node ${NODE_LEGACY}.x"
 
   [[ -d "$REC_ROOT" ]] && c_ok "записи разговоров: ${REC_ROOT}" \
                        || c_warn "каталог записей ${REC_ROOT} не найден — прослушивание будет недоступно"

@@ -18,6 +18,7 @@
     bucket: 'day',
     sla: 20,
     missed: { callback: 'no', via: '', page: 1, pageSize: 50, sort: 'calldate', dir: 'desc', bucket: 'day' },
+    conf: { room: '', hasRecording: 0, page: 1, pageSize: 50, sort: 'started', dir: 'desc', bucket: 'day' },
     depth: 0,     // how many in-app steps deep we are (drives the back button)
   };
 
@@ -117,6 +118,7 @@
     page: State.calls.page,
     bucket: State.bucket,
     missed: { ...State.missed },
+    conf: { ...State.conf },
     depth: State.depth,
   });
 
@@ -171,6 +173,7 @@
     State.calls.page = state.page || 1;
     if (state.bucket) State.bucket = state.bucket;
     if (state.missed) State.missed = { ...State.missed, ...state.missed };
+    if (state.conf) State.conf = { ...State.conf, ...state.conf };
     State.depth = state.depth || 0;
     syncFilterInputs();
     showView(State.view);
@@ -249,6 +252,12 @@
         ? State.meta.extensions.map((e) => opt(e.v, `${withName(e.v)} (${e.n})`, State.filters.extension)).join('') : '');
     $('#f-did').innerHTML = opt('', T('filters.did') + ': ' + T('filters.all'), State.filters.did) +
       (State.meta ? State.meta.dids.map((d) => opt(d.v, `${d.v} (${d.n})`, State.filters.did)).join('') : '');
+    const roomSel = $('#f-room');
+    if (roomSel) {
+      roomSel.innerHTML = opt('', `${T('conf.filter.room')}: ${T('conf.filter.all')}`, State.conf.room)
+        + ((State.meta && State.meta.rooms) || []).map((r) => opt(r.v, `${r.v} (${r.n})`, State.conf.room)).join('');
+      roomSel.value = State.conf.room || '';
+    }
     $('#f-search').placeholder = T('filters.search');
     $('#f-reset').textContent = T('filters.reset');
   }
@@ -284,6 +293,12 @@
         refresh();
       }, 350);
     };
+    const roomSel = $('#f-room');
+    if (roomSel) roomSel.onchange = (ev) => {
+      State.conf.room = ev.target.value;
+      State.conf.page = 1;
+      refresh();
+    };
     $('#f-reset').onclick = () => {
       State.filters = {
         range: '7d', from: '', to: '', direction: '', disposition: '',
@@ -292,6 +307,7 @@
       $('#f-search').value = '';
       $('#f-from').value = ''; $('#f-to').value = '';
       State.calls.page = 1;
+      State.conf = { ...State.conf, room: '', hasRecording: 0, page: 1 };
       renderFilterBar(); syncHistory(); refresh();
     };
   }
@@ -1032,6 +1048,9 @@
           <div style="grid-column:1/-1"><label>${esc(T('admin.recpaths'))}</label>
             <textarea id="rs-paths" rows="3" class="ctl" style="width:100%;font-family:ui-monospace,monospace">${esc(recSettings.settings.paths.join('\n'))}</textarea>
             <div class="hint">${esc(T('admin.recpathshint'))} ${esc(recSettings.placeholders.join(' '))}</div></div>
+          <div style="grid-column:1/-1"><label>${esc(T('admin.recconfpaths'))}</label>
+            <textarea id="rs-confpaths" rows="3" class="ctl" style="width:100%;font-family:ui-monospace,monospace">${esc((recSettings.settings.conferencePaths || []).join('\n'))}</textarea>
+            <div class="hint">${esc(T('admin.recconfhint'))} ${esc((recSettings.conferencePlaceholders || []).join(' '))}</div></div>
         </div>
         <div class="btn-row" style="margin-top:12px">
           <button class="btn primary" id="rs-save">${esc(T('admin.save'))}</button>
@@ -1130,6 +1149,7 @@
             root: $('#rs-root').value.trim(),
             extraRoots: $('#rs-extra').value,
             paths: $('#rs-paths').value,
+            conferencePaths: $('#rs-confpaths').value,
             altExtensions: $('#rs-ext').value,
           },
         });
@@ -1469,15 +1489,316 @@
 
   /* ----------------------------------------------------------- navigation */
 
+  /* --------------------------------------------------------- конференции */
+
+  const CONF_COLUMNS = [
+    { key: 'started', label: 'conf.started', sortable: true, render: (r) => esc(fmtTime(r.started)) },
+    { key: 'room', label: 'conf.room', sortable: true, render: (r) => `<b>${esc(r.room)}</b>${r.exten && r.exten !== r.room ? ` <span class="hint">${esc(r.exten)}</span>` : ''}` },
+    { key: 'duration', label: 'conf.duration', sortable: true, num: true, render: (r) => (r.ended ? fmtDur(r.duration) : `${fmtDur(r.duration)} <span class="pill busy">${esc(T('conf.running'))}</span>`) },
+    { key: 'members', label: 'conf.members', sortable: true, num: true, render: (r) => `${fmtInt(r.members)}<span class="hint"> · ${fmtInt(r.internal)} ${esc(T('conf.internal'))}${r.external ? ` / ${fmtInt(r.external)} ${esc(T('conf.ext'))}` : ''}</span>` },
+    { key: 'peak', label: 'conf.peak', sortable: true, num: true, render: (r) => fmtInt(r.peak) },
+    { key: 'talksec', label: 'conf.talksec', sortable: true, num: true, render: (r) => fmtDurLong(r.talksec) },
+    { key: 'members_list', label: 'conf.participants', sortable: false, render: (r) => esc(confMembersShort(r.memberlist)) },
+    { key: 'rec', label: 'tbl.rec', sortable: false, render: (r) => (r.recordingfile ? '🎧' : '') },
+  ];
+
+  /** «101:101:Ekaterina|trunk1:79990000005:» → «Ekaterina, 79990000005» */
+  function confMembersShort(list, limit = 4) {
+    const parts = String(list || '').split('|').filter(Boolean).map((p) => {
+      const [peer, numRaw, ...rest] = p.split(':');
+      const name = rest.join(':');
+      return name || numRaw || peer;
+    });
+    const head = parts.slice(0, limit).join(', ');
+    return parts.length > limit ? `${head} +${parts.length - limit}` : head;
+  }
+
+  function confQuery(extra = {}) {
+    const f = State.filters;
+    const q = new URLSearchParams();
+    if (f.from || f.to) {
+      if (f.from) q.set('from', f.from);
+      if (f.to) q.set('to', f.to);
+    } else if (f.range) q.set('range', f.range);
+    if (f.search) q.set('search', f.search);
+    if (State.conf.room) q.set('room', State.conf.room);
+    if (State.conf.hasRecording) q.set('hasRecording', '1');
+    for (const [k, v] of Object.entries(extra)) if (v !== undefined && v !== null && v !== '') q.set(k, v);
+    return q.toString();
+  }
+
+  async function renderConferences() {
+    const host = $('#view-conferences');
+    host.innerHTML = `<div class="spinner">${esc(T('common.loading'))}</div>`;
+    const [stats, list] = await Promise.all([
+      api(`/conferences/stats?${confQuery({ bucket: State.conf.bucket })}`),
+      api(`/conferences?${confQuery({
+        page: State.conf.page, pageSize: State.conf.pageSize,
+        sort: State.conf.sort, dir: State.conf.dir,
+      })}`),
+    ]);
+    const k = stats.kpi;
+
+    if (!k.sessions && !State.filters.search && !State.conf.room) {
+      host.innerHTML = `<div class="card"><h3>${esc(T('conf.title'))}</h3>
+        <div class="empty">${esc(T('conf.empty'))}</div></div>`;
+      return;
+    }
+
+    const status = Charts.STATUS();
+    const series = Charts.SERIES();
+    const opt = (v, label, cur) => `<option value="${esc(v)}"${cur === v ? ' selected' : ''}>${esc(label)}</option>`;
+
+    host.innerHTML = `
+      <div class="grid kpis">
+        ${kpiTile('conf.sessions', fmtInt(k.sessions), `${esc(T('conf.rooms'))}: ${fmtInt(k.rooms)}`)}
+        ${kpiTile('conf.members', fmtInt(k.members), `${esc(T('conf.external'))}: ${fmtInt(k.external)}`)}
+        ${kpiTile('conf.people', fmtDurLong(k.talksec))}
+        ${kpiTile('conf.avgduration', fmtDur(k.avg_duration), `${esc(T('conf.longest'))}: ${fmtDur(k.longest)}`)}
+        ${kpiTile('conf.avgsize', String(k.avg_members), `${esc(T('conf.maxpeak'))}: ${fmtInt(k.max_peak)}`)}
+        ${kpiTile('conf.recorded', fmtInt(k.recorded), k.sessions ? `${Math.round((k.recorded / k.sessions) * 100)}%` : '')}
+      </div>
+
+      <div class="card">
+        <h3>${esc(T('conf.dynamics'))}
+          <select class="ctl" id="conf-bucket">
+            ${['hour', 'day', 'week', 'month'].map((b) => opt(b, T(`bucket.${b}`), State.conf.bucket)).join('')}
+          </select>
+        </h3>
+        <div id="chart-conf-series"></div>
+        <div class="legend">
+          <span><i class="swatch" style="background:${series[0]}"></i>${esc(T('conf.sessions'))}</span>
+          <span><i class="swatch" style="background:${series[1]}"></i>${esc(T('conf.members'))}</span>
+        </div>
+      </div>
+
+      <div class="grid three">
+        <div class="card"><h3>${esc(T('conf.byroom'))}</h3><div id="chart-conf-rooms"></div></div>
+        <div class="card"><h3>${esc(T('conf.bysize'))}</h3><div id="chart-conf-sizes"></div></div>
+        <div class="card"><h3>${esc(T('conf.top'))}</h3><div id="chart-conf-people"></div></div>
+      </div>
+
+      <div class="card">
+        <h3>${esc(T('conf.title'))}
+          <span class="btn-row">
+            <label class="hint"><input type="checkbox" id="conf-rec"${State.conf.hasRecording ? ' checked' : ''}> ${esc(T('conf.filter.rec'))}</label>
+            ${State.user.can_export ? `<button class="btn small" id="conf-export">${esc(T('calls.export'))}</button>` : ''}
+          </span>
+        </h3>
+        <div class="sub">${esc(T('calls.found', { n: fmtInt(list.total) }))} · ${esc(T('conf.people'))}: ${fmtDurLong(list.totals.talksec)}</div>
+        <div class="tablewrap"><table class="data" id="conf-table">
+          <thead><tr>${CONF_COLUMNS.map((c) => `<th class="${c.sortable ? '' : 'no-sort'} ${c.num ? 'num' : ''}" data-sort="${c.sortable ? c.key : ''}">${esc(T(c.label))}${
+            c.sortable && c.key === State.conf.sort ? (State.conf.dir === 'asc' ? ' ▲' : ' ▼') : ''}</th>`).join('')}</tr></thead>
+          <tbody>${list.rows.length
+            ? list.rows.map((r) => `<tr class="rowlink" data-id="${esc(r.id)}">${
+                CONF_COLUMNS.map((c) => `<td class="${c.num ? 'num' : ''}">${c.render(r)}</td>`).join('')}</tr>`).join('')
+            : `<tr><td colspan="${CONF_COLUMNS.length}" class="empty">${esc(T('conf.none'))}</td></tr>`}</tbody>
+        </table></div>
+        <div class="pager" id="conf-pager"></div>
+      </div>`;
+
+    $('#conf-bucket').onchange = (ev) => { State.conf.bucket = ev.target.value; renderConferences(); };
+    $('#conf-rec').onchange = (ev) => {
+      State.conf.hasRecording = ev.target.checked ? 1 : 0;
+      State.conf.page = 1;
+      renderConferences();
+    };
+    const exp = $('#conf-export');
+    if (exp) exp.onclick = () => { window.location = `${API}/conferences.csv?${confQuery({ limit: 20000 })}`; };
+    $$('#conf-table th[data-sort]').forEach((th) => {
+      if (!th.dataset.sort) return;
+      th.onclick = () => {
+        if (State.conf.sort === th.dataset.sort) State.conf.dir = State.conf.dir === 'asc' ? 'desc' : 'asc';
+        else { State.conf.sort = th.dataset.sort; State.conf.dir = 'desc'; }
+        renderConferences();
+      };
+    });
+    $$('#conf-table tbody tr[data-id]').forEach((tr) => tr.onclick = () => openConference(tr.dataset.id));
+
+    const pages = Math.max(1, Math.ceil(list.total / State.conf.pageSize));
+    $('#conf-pager').innerHTML =
+      `<button class="btn small" id="cpg-prev"${State.conf.page <= 1 ? ' disabled' : ''}>${esc(T('calls.prev'))}</button>
+       <span>${esc(T('calls.page', { page: State.conf.page, pages }))}</span>
+       <button class="btn small" id="cpg-next"${State.conf.page >= pages ? ' disabled' : ''}>${esc(T('calls.next'))}</button>`;
+    $('#cpg-prev').onclick = () => { State.conf.page--; renderConferences(); };
+    $('#cpg-next').onclick = () => { State.conf.page++; renderConferences(); };
+
+    Charts.stackedBars($('#chart-conf-series'), {
+      rows: stats.series,
+      x: (r) => (State.conf.bucket === 'hour' ? String(r.k).slice(5, 16) : shortDay(r.k)),
+      series: [
+        { key: 'sessions', label: T('conf.sessions'), color: series[0] },
+        { key: 'members', label: T('conf.members'), color: series[1] },
+      ],
+      totalLabel: T('tbl.total'), height: 220, formatValue: fmtInt, emptyText: T('common.none'),
+    });
+
+    Charts.barChart($('#chart-conf-rooms'), {
+      rows: stats.rooms, label: (r) => r.k, value: (r) => r.sessions,
+      color: series[0], labelWidth: 110, formatValue: fmtInt, valueLabel: T('conf.sessions'),
+      tooltip: (r) => `<div class="tt-row"><span class="k">${esc(T('conf.sessions'))}</span><span class="v">${fmtInt(r.sessions)}</span></div>` +
+        `<div class="tt-row"><span class="k">${esc(T('conf.members'))}</span><span class="v">${fmtInt(r.members)}</span></div>` +
+        `<div class="tt-row"><span class="k">${esc(T('conf.avgduration'))}</span><span class="v">${fmtDur(r.avg_duration)}</span></div>`,
+      onClick: (r) => { State.conf.room = r.k; State.conf.page = 1; syncFilterInputs(); renderConferences(); },
+      emptyText: T('common.none'),
+    });
+
+    Charts.barChart($('#chart-conf-sizes'), {
+      rows: stats.sizes, label: (r) => `${r.k} ${T('conf.size.people')}`, value: (r) => r.sessions,
+      color: series[2], labelWidth: 120, formatValue: fmtInt, valueLabel: T('conf.sessions'),
+      emptyText: T('common.none'),
+    });
+
+    Charts.barChart($('#chart-conf-people'), {
+      rows: stats.people,
+      label: (r) => (r.name ? `${r.k} · ${r.name}` : withName(r.k)),
+      value: (r) => r.sessions,
+      color: (r) => (r.internal ? series[0] : status.serious),
+      labelWidth: 130, formatValue: fmtInt, valueLabel: T('conf.sessions'),
+      tooltip: (r) => `<div class="tt-row"><span class="k">${esc(T('conf.sessions'))}</span><span class="v">${fmtInt(r.sessions)}</span></div>` +
+        `<div class="tt-row"><span class="k">${esc(T('conf.intime'))}</span><span class="v">${fmtDurLong(r.seconds)}</span></div>`,
+      emptyText: T('common.none'),
+    });
+  }
+
+  async function openConference(id) {
+    const m = modal(T('conf.detail'), `<div class="spinner">${esc(T('common.loading'))}</div>`,
+      { history: `conf:${id}` });
+    let d;
+    try {
+      d = await api(`/conference/${encodeURIComponent(id)}`);
+    } catch (e) {
+      $('.modal-body', m.root).innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+      return;
+    }
+    const c = d.conference;
+    const t0 = new Date(String(c.started).replace(' ', 'T')).getTime();
+    const tEnd = c.ended ? new Date(String(c.ended).replace(' ', 'T')).getTime() : t0 + c.duration * 1000;
+    const span = Math.max(1000, tEnd - t0);
+    const pos = (t) => ((new Date(String(t).replace(' ', 'T')).getTime() - t0) / span) * 100;
+
+    const kv = [
+      [T('conf.room'), c.room],
+      [T('conf.exten'), c.exten || '—'],
+      [T('conf.started'), fmtTime(c.started)],
+      [T('conf.ended'), c.ended ? fmtTime(c.ended) : T('conf.running')],
+      [T('conf.duration'), fmtDur(c.duration)],
+      [T('conf.members'), `${c.members} (${c.internal} ${T('conf.internal')} / ${c.external} ${T('conf.ext')})`],
+      [T('conf.peak'), c.peak],
+      [T('conf.talksec'), fmtDurLong(c.talksec)],
+      ['id', c.id],
+    ];
+
+    const timeline = d.members.map((p) => {
+      const a = Math.max(0, pos(p.joined));
+      const b = Math.min(100, p.leftat ? pos(p.leftat) : 100);
+      const who = p.name || p.num || p.peer;
+      return `<div class="tl-row">
+        <div class="tl-chan" title="${esc(`${p.peer} ${p.num} ${p.name}`)}">${esc(who)}${p.internal ? '' : ' 🌐'}</div>
+        <div class="tl-bar"><div class="tl-seg tl-talk" style="left:${a}%;width:${Math.max(0.5, b - a)}%"
+             title="${esc(fmtTime(p.joined))} → ${esc(p.leftat ? fmtTime(p.leftat) : T('conf.running'))}"></div></div>
+      </div>`;
+    }).join('');
+
+    const callById = Object.fromEntries((d.calls || []).map((x) => [x.linkedid, x]));
+
+    $('.modal-body', m.root).innerHTML = `
+      <div class="kv">${kv.map(([a, b]) => `<div><span>${esc(a)}</span><b>${esc(b)}</b></div>`).join('')}</div>
+      <div class="hint">${esc(T(`conf.source.${c.source || 'cdr'}`))}</div>
+      ${c.recordingfile || true ? `<div id="conf-rec-box" class="card" style="padding:12px 14px">
+        <h3>${esc(T('tbl.rec'))}</h3>
+        <div class="sub">${esc(c.recordingfile || '')}</div>
+        <div id="conf-rec-controls" class="spinner">${esc(T('common.loading'))}</div>
+      </div>` : ''}
+      <div class="card" style="padding:12px 14px">
+        <h3>${esc(T('conf.timeline'))}</h3>
+        <div class="timeline">${timeline || `<div class="empty">${esc(T('common.none'))}</div>`}</div>
+      </div>
+      <div class="card" style="padding:12px 14px">
+        <h3>${esc(T('conf.participants'))}</h3>
+        <div class="tablewrap"><table class="data">
+          <thead><tr>
+            <th class="no-sort">${esc(T('tbl.number'))}</th><th class="no-sort">${esc(T('tbl.name'))}</th>
+            <th class="no-sort">${esc(T('conf.joined'))}</th><th class="no-sort">${esc(T('conf.left'))}</th>
+            <th class="no-sort num">${esc(T('conf.intime'))}</th><th class="no-sort">${esc(T('conf.calls'))}</th>
+          </tr></thead>
+          <tbody>${d.members.map((p) => {
+            const call = callById[p.linkedid];
+            return `<tr>
+              <td>${esc(p.num || p.peer)}${p.internal ? '' : ' 🌐'}</td>
+              <td>${esc(p.name || (p.internal ? extName(p.peer) : ''))}</td>
+              <td>${esc(fmtTime(p.joined))}</td>
+              <td>${esc(p.leftat ? fmtTime(p.leftat) : T('conf.running'))}</td>
+              <td class="num">${fmtDur(p.seconds)}</td>
+              <td>${call ? `<button class="btn small" data-call="${esc(p.linkedid)}">${esc(T('calls.detail'))}</button>` : ''}</td>
+            </tr>`;
+          }).join('')}</tbody>
+        </table></div>
+      </div>`;
+
+    $$('[data-call]', m.root).forEach((b) => b.onclick = () => { m.close(); openCall(b.dataset.call); });
+    loadConfRecording(c, m);
+  }
+
+  async function loadConfRecording(conf, m) {
+    const box = $('#conf-rec-controls', m.root);
+    if (!box) return;
+    let info;
+    try {
+      info = await api(`/conf-recording/${encodeURIComponent(conf.id)}/info`);
+    } catch (e) {
+      box.className = 'hint';
+      box.textContent = e.status === 403 ? T('calls.recdenied') : e.message;
+      return;
+    }
+    if (!info.available) {
+      box.className = 'hint';
+      box.textContent = conf.recordingfile ? T('conf.recmissing') : T('conf.norec');
+      return;
+    }
+    if (!info.canPlay) {
+      box.className = 'hint';
+      box.textContent = T('calls.recdenied');
+      return;
+    }
+    const url = `${API}/conf-recording/${encodeURIComponent(conf.id)}`;
+    box.className = '';
+    box.innerHTML = `<audio controls preload="none" src="${url}"></audio>
+      <div class="btn-row" style="margin-top:8px">
+        <span class="hint">${esc(info.file)} · ${esc(fmtBytes(info.size))}</span>
+        ${info.canDownload ? `<a class="btn small" href="${url}?download=1">${esc(T('calls.download'))}</a>` : ''}
+        ${info.canDelete ? `<button class="btn small danger" id="conf-rec-del">${esc(T('calls.delete'))}</button>` : ''}
+      </div>`;
+    const del = $('#conf-rec-del', m.root);
+    if (del) del.onclick = async () => {
+      if (!confirm(T('conf.confirmdel'))) return;
+      try {
+        await api(`/conf-recording/${encodeURIComponent(conf.id)}`, { method: 'DELETE' });
+        toast(T('conf.recdeleted'), 'ok');
+        m.close();
+        if (State.view === 'conferences') renderConferences();
+      } catch (e) { toast(e.message, 'err'); }
+    };
+  }
+
   const VIEWS = {
     dashboard: renderDashboard, calls: renderCalls, missed: renderMissed,
-    agents: renderAgents, queues: renderQueues, admin: renderAdmin,
+    agents: renderAgents, queues: renderQueues, conferences: renderConferences,
+    admin: renderAdmin,
   };
+
+  const CALL_FILTER_IDS = ['#f-direction', '#f-disposition', '#f-queue', '#f-agent',
+    '#f-extension', '#f-did'];
 
   function showView(view) {
     $$('.tab').forEach((t) => t.classList.toggle('active', t.dataset.view === view));
     $$('.view').forEach((v) => { v.hidden = v.id !== `view-${view}`; });
     $('#filters').hidden = view === 'admin';
+    // у конференции нет ни направления, ни очереди — вместо них выбор комнаты
+    const conf = view === 'conferences';
+    CALL_FILTER_IDS.forEach((id) => { const el = $(id); if (el) el.hidden = conf; });
+    const room = $('#f-room');
+    if (room) room.hidden = !conf;
   }
 
   /** Navigate to a view; by default this is a step you can come Back from. */

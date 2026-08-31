@@ -23,10 +23,19 @@ const { config, getPool, query, one, ROOT } = require('../lib/db');
 const settings = require('../lib/settings');
 const { peerExpr, fmtLocal, idJoin } = require('../lib/sql');
 const env = require('../lib/env');
+const rec = require('../lib/recordings');
 
 const esc = require('mysql2').escape;
 
 const EXT_RE = config.dialplan.internalExtensionPattern || '^[0-9]{2,6}$';
+// те же правила, что в SQL (lib/sql.js), но для строк в Node
+const EXT_TEST = (v) => new RegExp(EXT_RE).test(String(v == null ? '' : v).trim());
+const channelPeer = (ch) => {
+  const tail = String(ch || '').split('/').pop() || '';
+  if (String(ch || '').startsWith('Local/')) return tail.split(';')[0].split('@')[0];
+  const i = tail.lastIndexOf('-');
+  return i > 0 ? tail.slice(0, i) : tail;
+};
 const LOCAL_PREFIXES = (config.dialplan.localPrefixes || []).map((p) => `'${p}%'`);
 const notLocal = LOCAL_PREFIXES.length
   ? `AND ${LOCAL_PREFIXES.map((p) => `${peerExpr('dstchannel')} NOT LIKE ${p}`).join(' AND ')}`
@@ -333,6 +342,243 @@ SET m.callback_at = x.cb_at, m.callback_type = x.cb_type`;
   return res.affectedRows;
 }
 
+/* --------------------------------------------------------------- pass 5 -- */
+/**
+ * Конференции ConfBridge/MeetMe.
+ *
+ * В CDR каждый участник — обычное плечо с lastapp = ConfBridge и комнатой в
+ * lastdata; сессии как таковой в базе нет. Поэтому участники собираются в
+ * сессии здесь, в Node: комната живёт, пока в ней кто-то есть, а пауза длиннее
+ * conferenceGapSeconds означает, что мост разрушен и следующий вход — уже
+ * новая сессия. Если есть CEL, времена входа/выхода берутся из APP_START /
+ * APP_END (это ровно время в конференции), а bridge_id из softmix-моста
+ * склеивает участников надёжнее любых эвристик.
+ */
+const CONF_APPS = ['ConfBridge', 'MeetMe'];
+
+/** «room101,options» → room101 */
+const roomOf = (data) => String(data || '').split(',')[0].trim();
+
+async function loadConferences(from, to, overlapMinutes, hasCel, gapSeconds) {
+  const START = `\`${S.start}\``;
+  const CALLID = `\`${S.callId}\``;
+  const apps = CONF_APPS.map((a) => esc(a)).join(',');
+  const lower = from ? `AND ${START} >= DATE_SUB(${esc(from)}, INTERVAL ${overlapMinutes} MINUTE)` : '';
+  const upper = to ? `AND ${START} < ${esc(to)}` : '';
+
+  // 1. участники по CDR — есть всегда
+  const legs = await query(`
+    SELECT ${CALLID} AS linkedid, ${START} AS calldate, duration, billsec, channel, dst,
+           src, ${S.opt('cnum')} AS cnum, ${S.opt('clid')} AS clid, lastdata,
+           ${peerExpr('channel')} AS peer
+    FROM cdr
+    WHERE lastapp IN (${apps}) ${lower} ${upper}
+    ORDER BY ${START}`);
+
+  const members = new Map();   // channel+joined → участник
+  const keyOf = (m) => `${m.channel}|${m.joined}`;
+  const secs = (a, b) => Math.max(0, Math.round((new Date(b) - new Date(a)) / 1000));
+
+  for (const l of legs) {
+    // без CEL время в конференции неизвестно: считаем от ответа до конца плеча
+    const start = new Date(String(l.calldate).replace(' ', 'T'));
+    const joined = new Date(start.getTime() + Math.max(0, (l.duration - l.billsec)) * 1000);
+    const leftat = new Date(start.getTime() + l.duration * 1000);
+    const name = String(l.clid || '').replace(/ *<[^>]*>$/, '').replace(/^"|"$/g, '').trim();
+    const m = {
+      room: roomOf(l.lastdata) || String(l.dst || ''),
+      exten: String(l.dst || ''),
+      linkedid: l.linkedid, channel: l.channel, peer: l.peer || '',
+      num: l.cnum || l.src || '', name: name && name !== l.src ? name : '',
+      joined: fmtLocal(joined), leftat: fmtLocal(leftat),
+      bridge: null, source: 'cdr',
+    };
+    m.seconds = secs(m.joined, m.leftat);
+    members.set(keyOf(m), m);
+  }
+
+  // 2. CEL уточняет времена и даёт bridge_id — по нему участники склеиваются
+  //    в сессию без эвристик
+  if (hasCel) {
+    const CELID = `\`${CS.callId}\``;
+    // Хвост после окна обязателен: участники выходят позже, чем начался
+    // последний звонок чанка, и без него сессия осталась бы «незакрытой».
+    const tail = Math.max(overlapMinutes, 12 * 60);
+    const cond = [];
+    if (from) cond.push(`eventtime >= DATE_SUB(${esc(from)}, INTERVAL ${overlapMinutes} MINUTE)`);
+    if (to) cond.push(`eventtime < DATE_ADD(${esc(to)}, INTERVAL ${tail} MINUTE)`);
+    const where = cond.length ? `WHERE ${cond.join(' AND ')}` : '';
+    const events = await query(`
+      SELECT eventtime, eventtype, channame, ${CELID} AS linkedid, appname, appdata,
+             cid_num, cid_name, exten, extra
+      FROM cel ${where}
+      ORDER BY eventtime, id`);
+
+    const byChannel = new Map();       // канал → участник (последний вход)
+    const bridgeOf = new Map();        // канал → bridge_id softmix-моста
+    for (const e of events) {
+      const isConfApp = CONF_APPS.includes(e.appname);
+      if ((e.eventtype === 'BRIDGE_ENTER' || e.eventtype === 'BRIDGE_EXIT')
+          && /softmix/.test(e.extra || '')) {
+        const id = /"bridge_id"\s*:\s*"([^"]+)"/.exec(e.extra || '');
+        if (id) bridgeOf.set(e.channame, id[1]);
+      }
+      if (!isConfApp) continue;
+      if (e.eventtype === 'APP_START' || e.eventtype === 'CONF_ENTER') {
+        const name = String(e.cid_name || '').trim();
+        byChannel.set(e.channame, {
+          room: roomOf(e.appdata) || String(e.exten || ''),
+          exten: String(e.exten || ''),
+          linkedid: e.linkedid, channel: e.channame,
+          peer: null,   // заполним из CDR-плеча, если оно есть
+          num: e.cid_num || '', name: name && name !== e.cid_num ? name : '',
+          joined: String(e.eventtime), leftat: null,
+          bridge: null, source: 'cel',
+        });
+      } else if (e.eventtype === 'APP_END' || e.eventtype === 'CONF_EXIT') {
+        const m = byChannel.get(e.channame);
+        if (m && !m.leftat) {
+          m.leftat = String(e.eventtime);
+          m.bridge = bridgeOf.get(e.channame) || null;
+          m.seconds = secs(m.joined, m.leftat);
+          members.set(keyOf(m), m);
+          byChannel.delete(e.channame);
+          // CDR-приближение для того же канала больше не нужно
+          for (const [k, v] of members) {
+            if (v.source === 'cdr' && v.channel === m.channel
+                && Math.abs(new Date(v.joined) - new Date(m.joined)) < 3600e3) members.delete(k);
+          }
+        }
+      }
+    }
+    // участники, не вышедшие к концу окна (конференция ещё идёт)
+    for (const m of byChannel.values()) {
+      m.leftat = null;
+      m.bridge = bridgeOf.get(m.channel) || null;
+      m.seconds = 0;
+      members.set(keyOf(m), m);
+    }
+  }
+
+  if (!members.size) return { sessions: 0, members: 0 };
+
+  // 3. сессии: сначала по bridge_id, остальных — по комнате и разрыву
+  const all = [...members.values()].filter((m) => m.room);
+  // недостающие peer/имя подтягиваем из CDR-плеча того же канала
+  const byChan = new Map();
+  for (const m of all) if (m.peer) byChan.set(m.channel, m);
+  for (const m of all) if (!m.peer) m.peer = (byChan.get(m.channel) || {}).peer || channelPeer(m.channel);
+
+  all.sort((a, b) => String(a.joined).localeCompare(String(b.joined)));
+  const sessions = [];
+  const byBridge = new Map();
+  const openByRoom = new Map();
+
+  for (const m of all) {
+    if (m.bridge && byBridge.has(m.bridge)) { byBridge.get(m.bridge).members.push(m); continue; }
+    const open = openByRoom.get(m.room);
+    const gapOk = open && new Date(m.joined) - new Date(open.lastLeft) <= gapSeconds * 1000;
+    if (open && gapOk && !(m.bridge && open.bridge && m.bridge !== open.bridge)) {
+      open.members.push(m);
+      if (m.bridge && !open.bridge) { open.bridge = m.bridge; byBridge.set(m.bridge, open); }
+    } else {
+      const s = { room: m.room, exten: m.exten, bridge: m.bridge, members: [m], lastLeft: m.leftat };
+      sessions.push(s);
+      openByRoom.set(m.room, s);
+      if (m.bridge) byBridge.set(m.bridge, s);
+    }
+    const cur = openByRoom.get(m.room);
+    const leftAt = m.leftat || m.joined;
+    if (!cur.lastLeft || new Date(leftAt) > new Date(cur.lastLeft)) cur.lastLeft = leftAt;
+  }
+
+  // 4. метрики сессии и запись
+  const rows = [];
+  const memberRows = [];
+  for (const s of sessions) {
+    const started = s.members.reduce((a, m) => (a && a < m.joined ? a : m.joined), null);
+    if (from && started < from) continue;             // сессия принадлежит прошлому чанку
+    const openMember = s.members.some((m) => !m.leftat);
+    const ended = openMember ? null
+      : s.members.reduce((a, m) => (a && a > m.leftat ? a : m.leftat), null);
+    // «ещё идёт»: конца нет, но длительность показываем по последнему событию
+    const lastSeen = s.members.reduce(
+      (a, m) => { const t = m.leftat || m.joined; return a && a > t ? a : t; }, null);
+    const id = s.bridge || `${s.room}-${String(started).replace(/[^0-9]/g, '')}`;
+
+    // пик одновременных участников — развёрткой событий входа/выхода
+    const marks = [];
+    for (const m of s.members) {
+      marks.push([m.joined, 1]);
+      marks.push([m.leftat || ended || lastSeen || m.joined, -1]);
+    }
+    marks.sort((a, b) => (String(a[0]).localeCompare(String(b[0])) || a[1] - b[1]));
+    let cur = 0; let peak = 0;
+    for (const [, d] of marks) { cur += d; if (cur > peak) peak = cur; }
+
+    const internal = s.members.filter((m) => m.internal ?? EXT_TEST(m.peer || m.num)).length;
+    rows.push({
+      id, room: s.room, exten: s.exten, started,
+      ended, duration: secs(started, ended || lastSeen),
+      members: s.members.length, peak,
+      talksec: s.members.reduce((a, m) => a + (m.seconds || 0), 0),
+      internal, external: s.members.length - internal,
+      source: s.members.some((m) => m.source === 'cel') ? 'cel' : 'cdr',
+    });
+    for (const m of s.members) {
+      memberRows.push([id, m.linkedid || '', m.channel || '', m.peer || '', m.num || '',
+        m.name || '', m.joined, m.leftat, m.seconds || 0, EXT_TEST(m.peer || m.num) ? 1 : 0]);
+    }
+  }
+  if (!rows.length) return { sessions: 0, members: 0 };
+
+  // 5. перезапись окна: пересчёт мог поменять границы сессий
+  const ids = rows.map((r) => r.id);
+  const ph = ids.map(() => '?').join(',');
+  if (from && to) {
+    const old = await query(
+      'SELECT id FROM cdr_conferences WHERE started >= ? AND started < ?', [from, to]);
+    const drop = [...new Set([...old.map((o) => o.id), ...ids])];
+    for (let i = 0; i < drop.length; i += 200) {
+      const b = drop.slice(i, i + 200);
+      const p = b.map(() => '?').join(',');
+      await query(`DELETE FROM cdr_conf_members WHERE conf_id IN (${p})`, b);
+      await query(`DELETE FROM cdr_conferences WHERE id IN (${p})`, b);
+    }
+  } else {
+    await query(`DELETE FROM cdr_conf_members WHERE conf_id IN (${ph})`, ids);
+    await query(`DELETE FROM cdr_conferences WHERE id IN (${ph})`, ids);
+  }
+
+  await getPool().query(
+    `INSERT INTO cdr_conferences
+       (id, room, exten, started, ended, duration, members, peak, talksec, internal, external, source)
+     VALUES ?`,
+    [rows.map((r) => [r.id, r.room, r.exten, r.started, r.ended, r.duration, r.members,
+      r.peak, r.talksec, r.internal, r.external, r.source])]
+  );
+  for (let i = 0; i < memberRows.length; i += 500) {
+    await getPool().query(
+      `INSERT INTO cdr_conf_members
+         (conf_id, linkedid, channel, peer, num, name, joined, leftat, seconds, internal)
+       VALUES ?`,
+      [memberRows.slice(i, i + 500)]
+    );
+  }
+
+  // 6. файл записи ищем на диске: в CDR его имени нет
+  let recorded = 0;
+  for (const r of rows) {
+    const found = await rec.locateConference(r).catch(() => null);
+    if (!found) continue;
+    recorded += 1;
+    await query('UPDATE cdr_conferences SET recordingfile = ? WHERE id = ?',
+      [require('path').basename(found.path), r.id]);
+  }
+
+  return { sessions: rows.length, members: memberRows.length, recorded };
+}
+
 /* ------------------------------------------------------------------ main */
 
 const fmtDate = fmtLocal;   // в cdr лежит локальное время сервера, не UTC
@@ -350,6 +596,9 @@ async function main() {
     String((config.etl && config.etl.callbackHours) || 72)), 10));
   const tailDigits = Math.max(5, parseInt(String((config.etl && config.etl.numberTailDigits) || 9), 10));
   const overlapMin = Math.max(0, parseInt(val('--overlap-minutes', '120'), 10));
+  // пауза, после которой вход в комнату считается новой конференцией
+  const confGap = Math.max(0, parseInt(val('--conference-gap',
+    String((config.etl && config.etl.conferenceGapSeconds) || 60)), 10));
   const quiet = has('--quiet');
 
   const environment = await inspect();
@@ -370,6 +619,8 @@ async function main() {
 
   if (full) {
     await query('TRUNCATE TABLE cdr_calls');
+    await query('TRUNCATE TABLE cdr_conf_members');
+    await query('TRUNCATE TABLE cdr_conferences');
   } else if (days) {
     const d = new Date(Date.now() - parseInt(days, 10) * 86400000);
     since = fmtDate(d);
@@ -395,6 +646,8 @@ async function main() {
   let cel = 0;
   let ql = 0;
   let callbacks = 0;
+  let confs = 0;
+  let confMembers = 0;
   let chunks = 0;
 
   while (cursor < end) {
@@ -408,6 +661,8 @@ async function main() {
     if (environment.hasCel) cel += await enrichFromCel(from, to);
     if (environment.hasQueuelog) ql += await enrichFromQueuelog(from, to);
     callbacks += await findCallbacks(from, to, callbackHours, tailDigits);
+    const c = await loadConferences(from, to, overlapMin, environment.hasCel, confGap);
+    confs += c.sessions; confMembers += c.members;
     chunks += 1;
 
     if (!quiet) {
@@ -430,6 +685,7 @@ async function main() {
     `[etl] ${full ? 'полный пересчёт' : `с ${since}`} · чанков: ${chunks} · строк сводки: ${merged}` +
     (environment.hasCel ? ` · cel: ${cel}` : '') + (environment.hasQueuelog ? ` · queue_log: ${ql}` : '') +
     ` · перезвонов найдено: ${callbacks}` +
+    (confs ? ` · конференций: ${confs} (участников ${confMembers})` : '') +
     ` · всего звонков: ${total.n} (${total.mn} .. ${total.mx}) за ${Math.round((Date.now() - t0) / 1000)} с`
   );
   await getPool().end();

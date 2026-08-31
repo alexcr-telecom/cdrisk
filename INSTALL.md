@@ -8,11 +8,14 @@
 
 | Система | Node.js | Веб-сервер | Примечание |
 |---|---|---|---|
-| FreePBX 13–17 (SNG7 / CentOS 7) | 16.x | Apache (httpd) | ставится рядом с FreePBX, порт 3010 внутри |
-| CentOS / RHEL / Rocky / AlmaLinux 8–9 | 18.x | Apache или nginx | |
-| Debian 10–12 | 18.x | nginx или Apache | |
-| Ubuntu 18.04 | 16.x | nginx или Apache | Node 18 требует glibc ≥ 2.28 |
-| Ubuntu 20.04–24.04 | 18.x | nginx или Apache | |
+| FreePBX 13–17 (SNG7 / CentOS 7) | 16.x | Apache (httpd) | glibc 2.17 — новее Node туда не встаёт |
+| CentOS / RHEL / Rocky / AlmaLinux 8–9 | 22.x | Apache или nginx | |
+| Debian 10–12 | 22.x | nginx или Apache | |
+| Ubuntu 18.04 | 16.x | nginx или Apache | glibc 2.27 |
+| Ubuntu 20.04–24.04 | 22.x | nginx или Apache | |
+
+Ветка Node.js выбирается по glibc: `>= 2.28` — 22.x (LTS), иначе 16.x.
+Задать вручную — `--node-version N`.
 
 Требуется: MariaDB/MySQL с базой CDR Asterisk (обычно `asteriskcdrdb`),
 systemd, 200 МБ на диске. Оперативной памяти — около 80 МБ на процесс.
@@ -30,8 +33,9 @@ sudo ./install.sh
 
 Скрипт сам:
 
-1. определяет дистрибутив и ставит Node.js нужной ветки (16 для CentOS 7 и
-   Ubuntu 18.04, 18 для остальных);
+1. определяет дистрибутив и ставит Node.js нужной ветки (22.x, а на системах
+   с glibc < 2.28 — 16.x); если Node уже стоит, но ветка снята с поддержки,
+   печатает предупреждение, ничего не переустанавливая;
 2. берёт доступ к MariaDB из конфигов АТС — `/etc/freepbx.conf`,
    `/etc/amportal.conf` (старые сборки), настройка `CDRDBNAME` в
    `freepbx_settings`, а если CDR пишется мимо FreePBX —
@@ -138,7 +142,7 @@ curl -fsSL https://rpm.nodesource.com/setup_16.x | sudo bash -
 sudo yum install -y nodejs
 
 # Debian/Ubuntu
-curl -fsSL https://deb.nodesource.com/setup_18.x | sudo bash -
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo bash -
 sudo apt install -y nodejs
 
 # 2. файлы
@@ -153,6 +157,10 @@ GRANT SELECT,INSERT,UPDATE,DELETE,CREATE,DROP,INDEX,ALTER
   ON asteriskcdrdb.cdr_calls TO 'cdrisk'@'localhost';
 GRANT SELECT,INSERT,UPDATE,DELETE,CREATE,DROP,INDEX,ALTER
   ON asteriskcdrdb.cdr_calls_state TO 'cdrisk'@'localhost';
+GRANT SELECT,INSERT,UPDATE,DELETE,CREATE,DROP,INDEX,ALTER
+  ON asteriskcdrdb.cdr_conferences TO 'cdrisk'@'localhost';
+GRANT SELECT,INSERT,UPDATE,DELETE,CREATE,DROP,INDEX,ALTER
+  ON asteriskcdrdb.cdr_conf_members TO 'cdrisk'@'localhost';
 GRANT SELECT,INSERT,UPDATE,DELETE,CREATE,DROP,INDEX,ALTER
   ON asteriskcdrdb.cdrisk_users TO 'cdrisk'@'localhost';
 GRANT SELECT,INSERT,UPDATE,DELETE,CREATE,DROP,INDEX,ALTER
@@ -374,4 +382,5 @@ npm test        # node test/ui-smoke.js
 ```
 
 Таблицы, которые создаёт приложение: `cdr_calls`, `cdr_calls_state`,
-`cdrisk_users`, `cdrisk_sessions`, `cdrisk_audit`. Всё остальное — только чтение.
+`cdr_conferences`, `cdr_conf_members`, `cdrisk_users`, `cdrisk_sessions`,
+`cdrisk_audit`. Всё остальное — только чтение.

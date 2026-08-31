@@ -38,6 +38,7 @@
       <button class="tab" data-view="missed" data-i18n="nav.missed">Пропущенные</button>
       <button class="tab" data-view="agents" data-i18n="nav.agents">Операторы</button>
       <button class="tab" data-view="queues" data-i18n="nav.queues">Очереди</button>
+      <button class="tab" data-view="conferences" data-i18n="nav.conferences">Конференции</button>
       <button class="tab admin-only" data-view="admin" data-i18n="nav.admin" hidden>Администрирование</button>
     </nav>
     <div class="topbar-right">
@@ -68,6 +69,7 @@
       <select id="f-agent" class="ctl"></select>
       <select id="f-extension" class="ctl"></select>
       <select id="f-did" class="ctl"></select>
+      <select id="f-room" class="ctl" hidden></select>
     </div>
     <div class="fgroup grow">
       <input id="f-search" class="ctl search" placeholder="🔍">
@@ -82,6 +84,7 @@
     <section class="view" id="view-missed" hidden></section>
     <section class="view" id="view-agents" hidden></section>
     <section class="view" id="view-queues" hidden></section>
+    <section class="view" id="view-conferences" hidden></section>
     <section class="view" id="view-admin" hidden></section>
   </main>
 
