@@ -35,9 +35,15 @@ Debian, Ubuntu; установка одним скриптом, в том чис
 
 ```bash
 sudo ./install.sh              # определит систему, FreePBX, БД и веб-сервер
+sudo ./install.sh --check      # проверить готовность, ничего не меняя
 sudo ./install.sh --dry-run    # посмотреть, что будет сделано
+sudo ./install.sh --upgrade    # обновить установленную копию
 ./bin/package.sh               # собрать дистрибутив для переноса на АТС
 ```
+
+Доступ к БД берётся из конфигов АТС (`/etc/freepbx.conf`, `/etc/amportal.conf`,
+`CDRDBNAME` в настройках FreePBX, `cdr_mysql.conf`, DSN из `odbc.ini`), ветка
+Node.js выбирается по glibc: 22.x, а на CentOS 7 и Ubuntu 18.04 — 16.x.
 
 На этом сервере приложение установлено в `/var/www/html/cdrisk`
 (установщик по умолчанию кладёт в `/opt/cdrisk`).
@@ -135,6 +141,50 @@ exten => 555,1,Set(CONFBRIDGE(bridge,record_conference)=yes)
   попадает во время сессии. Права на прослушивание, скачивание и удаление —
   те же, что для обычных записей.
 
+## Причина отбоя (hangupcause)
+
+Код Q.850 показывается в списке звонков и в карточке (`16 normal clearing`,
+`17 user busy`, `19 no answer`, `21 call rejected`, `34 no circuit available`,
+`127 interworking`), а срез `by=hangupcause` строит распределение причин.
+
+Основной источник — событие `HANGUP` в `cel`: там код и инициатор отбоя лежат
+в `extra`, ничего настраивать не нужно.
+
+Если **CEL выключен**, причину можно писать в CDR из диалплана, а CDRisk
+подхватит её из указанной колонки — `config.json`:
+
+```json
+"dialplan": { "hangupCauseField": "userfield" }
+```
+
+Пример на hangup-handler (Asterisk 11+, срабатывает на любом завершении):
+
+```
+[globals]
+; вешаем обработчик на исходящие вызовы
+[from-internal-custom]
+exten => _X.,1,Set(CHANNEL(hangup_handler_push)=sub-cdr-cause,s,1)
+ same => n,Return()
+
+[sub-cdr-cause]
+exten => s,1,NoOp(Причина отбоя: ${HANGUPCAUSE} ${HANGUPCAUSE(${CHANNEL},ast)})
+ same => n,Set(CDR(userfield)=cause=${HANGUPCAUSE})
+ same => n,Return()
+```
+
+Тот же результат через расширение `h`, если обработчики не используются:
+
+```
+exten => h,1,Set(CDR(userfield)=cause=${HANGUPCAUSE})
+```
+
+Принимается и `16`, и `cause=16`, и `cause=16;что-то ещё` — так поле можно
+делить с другими метками. Значение из CDR используется, когда CEL молчит:
+если событие `HANGUP` есть, приоритет у него.
+
+После изменения диалплана пересчитайте затронутый период:
+`node bin/etl.js --days 7`.
+
 ## Совместимость с разными АТС
 
 Раскладка таблицы `cdr` определяется автоматически (`lib/env.js`), поэтому
@@ -194,7 +244,8 @@ node bin/user.js disable operator1
 
 * **только файлы** — удаляются аудиофайлы, ссылки `recordingfile` очищаются;
 * **файлы + очистка БД** — дополнительно удаляются строки из `cdr`, `cel`,
-  `queuelog` и сводки `cdr_calls`.
+  `queuelog`, сводки `cdr_calls` и собранные из этих звонков сессии
+  конференций.
 
 Требуется подтверждение и обязательный фильтр по датам; результат пишется в
 журнал действий. Ограничение на один запуск — `admin.maxPurge` в `config.json`.
@@ -212,6 +263,7 @@ node bin/user.js disable operator1
 | `extraRoots` | дополнительные каталоги (например, архив на другом диске) |
 | `paths` | шаблоны путей, по порядку приоритета |
 | `altExtensions` | другие расширения того же файла (`.wav` → `.mp3`) |
+| `conferencePaths` | шаблоны записей конференций; здесь работает `*`, подстановки — `{root} {room} {exten} {Y} {m} {d}` |
 
 Подстановки в шаблонах: `{root} {file} {stem} {ext} {Y} {m} {d} {H} {M} {S}
 {did} {src} {dst} {agent} {linkedid}`. Дата берётся из имени файла
@@ -237,7 +289,7 @@ node bin/user.js disable operator1
 | endpoint | назначение |
 |---|---|
 | `POST /api/auth/login` · `/logout` · `GET /auth/me` · `POST /auth/password` | сессия |
-| `GET /api/meta` | диапазон данных, очереди, операторы, транки, имена номеров |
+| `GET /api/meta` | диапазон данных, очереди, операторы, номера, транки, комнаты конференций |
 | `GET /api/summary` | KPI + сравнение с предыдущим периодом |
 | `GET /api/timeseries?bucket=hour\|day\|week\|month\|hod\|dow` | динамика |
 | `GET /api/heatmap` | матрица «день недели × час» |
@@ -247,6 +299,10 @@ node bin/user.js disable operator1
 | `GET /api/calls` · `GET /api/calls.csv` | список звонков и выгрузка |
 | `GET /api/call/:linkedid` | карточка: плечи CDR, события CEL, queue_log, хронология |
 | `GET /api/recording/:linkedid[/info]` · `DELETE` | запись разговора |
+| `GET /api/conferences` · `GET /api/conferences.csv` | сессии конференций и выгрузка |
+| `GET /api/conferences/stats` | KPI конференций, динамика, комнаты, размеры, участники |
+| `GET /api/conference/:id` | карточка: участники, времена входа/выхода, их звонки |
+| `GET /api/conf-recording/:id[/info]` · `DELETE` | запись конференции |
 | `/api/admin/users` · `/audit` · `/recordings/preview` · `/recordings/delete` · `/etl` | администрирование |
 
 Общие параметры фильтра: `range=today|yesterday|1d|7d|30d|90d|mtd|all` либо
@@ -256,6 +312,10 @@ node bin/user.js disable operator1
 `weekdays=1,2,3`, `hasRecording=1`, `queued=1`, `transfers=1`,
 `via=queue|direct` (как пришёл звонок), `callback=yes|no` (был ли перезвон).
 Те же параметры принимает групповое удаление записей.
+
+У конференций свой набор: `range`/`from`/`to`, `room`, `exten`, `search`
+(комната, номер или имя участника), `minMembers`, `minDuration`,
+`hasRecording=1`.
 
 ## Как считаются метрики
 
@@ -278,3 +338,8 @@ node bin/user.js disable operator1
   Номера сравниваются по последним `etl.numberTailDigits` цифрам (9), поэтому
   `+7…`, `8…`, `0…` и `972…` совпадают между собой. Результат хранится в
   `cdr_calls.callback_at` / `callback_type` и пересчитывается вместе со сводкой.
+* **Конференция** — сессия комнаты: участники склеиваются по `bridge_id`
+  softmix-моста из CEL, а без CEL — по имени комнаты и паузе
+  (`etl.conferenceGapSeconds`, 60 с). **Длительность** — от входа первого
+  участника до выхода последнего, **человеко-время** — сумма времени всех
+  участников, **пик** — максимум одновременно находившихся в комнате.

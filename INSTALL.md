@@ -1,8 +1,8 @@
 # CDRisk — установка и эксплуатация
 
 Веб-статистика Asterisk CDR/CEL: дашборд, список звонков с карточкой вызова,
-отчёты по операторам и очередям, прослушивание и удаление записей с
-разграничением прав.
+пропущенные с отслеживанием перезвона, отчёты по операторам и очередям,
+конференции ConfBridge, прослушивание и удаление записей с разграничением прав.
 
 Поддерживаемые системы:
 
@@ -249,6 +249,9 @@ HTTPS обязателен, если статистика доступна из 
 | **Двойная кодировка имён** (Asterisk пишет UTF-8 в latin1-соединение) | `bin/detect-charset.js` определяет это при установке и включает починку; иврит/кириллица читаются корректно |
 | **Node.js 8 в системе, 16 только у root через nvm** | установщик находит подходящий интерпретатор и, если он недоступен сервисному пользователю, копирует среду в `/opt/cdrisk/runtime` — системные пакеты не трогаются |
 | **MySQL root недоступен, у `freepbxuser` нет CREATE USER** | приложение настраивается на учётную запись FreePBX; отдельный пользователь БД создаётся, только если есть права (`--db-root-pass`) |
+| **Конференции ConfBridge** — сессии комнаты в базе нет, есть только плечи участников | сессии собираются проходом ETL: по `bridge_id` softmix-моста из CEL, а без CEL — по комнате и паузе |
+| **Запись конференции** названа в диалплане (`record_file`) и в CDR не попадает | ищется на диске по шаблонам `recordings.conferencePaths` с `*`, из совпавших берётся файл, попавший во время сессии |
+| **Голый Asterisk вместо FreePBX** — в `cdr` `start` вместо `calldate`, нет `linkedid`/`did`/`recordingfile` | раскладка определяется автоматически, звонок группируется по `uniqueid`, отсутствующие колонки подставляются пустыми |
 
 Что установка **не** делает на боевой АТС: не ставит пакеты (с `--skip-deps`),
 не меняет схему `cdr`/`cel`, не создаёт индексы без явного `--create-indexes`,
@@ -310,6 +313,48 @@ node bin/user.js passwd admin --password 'newsecret'
 После изменения нужен пересчёт затронутого периода:
 `node bin/etl.js --days 30`.
 
+Конференции: раздел наполняется сам, как только в CDR появляются вызовы
+`ConfBridge`/`MeetMe`. Запись включается в диалплане, и её имя в CDR не
+попадает:
+
+```
+exten => 555,1,Set(CONFBRIDGE(bridge,record_conference)=yes)
+ same => n,Set(CONFBRIDGE(bridge,record_file)=/var/spool/asterisk/monitor/room_555_${CALLERID(num)})
+ same => n,ConfBridge(room101)
+```
+
+Файл ищется по шаблонам «Администрирование» → «Записи разговоров» →
+«Шаблоны записей конференций» (`{root} {room} {exten} {Y} {m} {d}` и `*`).
+Пауза, после которой вход в комнату считается новой сессией, —
+`etl.conferenceGapSeconds` (60 с).
+
+Причина отбоя (Q.850) берётся из события `HANGUP` в `cel` — настраивать
+ничего не нужно. Если CEL на АТС выключен, пишите причину в CDR из диалплана:
+
+```
+[from-internal-custom]
+exten => _X.,1,Set(CHANNEL(hangup_handler_push)=sub-cdr-cause,s,1)
+ same => n,Return()
+
+[sub-cdr-cause]
+exten => s,1,NoOp(Причина отбоя: ${HANGUPCAUSE})
+ same => n,Set(CDR(userfield)=cause=${HANGUPCAUSE})
+ same => n,Return()
+```
+
+и укажите колонку в `config.json`:
+
+```json
+"dialplan": { "hangupCauseField": "userfield" }
+```
+
+Принимается `16`, `cause=16` и `cause=16;прочее`. Значение из CDR берётся
+только там, где нет события CEL. После правки — `node bin/etl.js --days 7`.
+
+> Внимание: если в `userfield` у вас уже лежит имя файла записи
+> (`recordings.field = userfield`), возьмите под причину другую колонку —
+> например `accountcode`.
+
 Импорт текстовых `queue_log` (для точных метрик очередей):
 
 ```bash
@@ -321,14 +366,24 @@ node bin/import-queuelog.js /var/log/asterisk/queue_log*
 ## 7. Обновление
 
 ```bash
-cd /opt/cdrisk && sudo systemctl stop cdrisk
-sudo tar -xzf ~/cdrisk-1.1.0.tar.gz -C /tmp
-sudo ./install.sh --prefix /opt/cdrisk --skip-etl -y   # из распакованного каталога
+tar -xzf ~/cdrisk-<новая-версия>.tar.gz && cd cdrisk-<новая-версия>
+sudo ./install.sh --upgrade                      # копия в /opt/cdrisk
+sudo ./install.sh --prefix /opt/cdrisk2 --name cdrisk2 --upgrade
 ```
 
-`config.json` не перезаписывается: новая версия кладётся рядом как
-`config.json.new`. После обновления схема таблиц догоняется автоматически при
-первом запуске и при `node bin/etl.js`.
+`--upgrade` обновляет только файлы приложения, юниты systemd и схему
+собственных таблиц, после чего перезапускает сервис. Не трогает `config.json`,
+базу, учётные записи и сессии — переустанавливать пользователя БД не нужно.
+
+Если в новой версии появились параметры конфигурации, рядом кладётся
+`config.json.new` — сравните и перенесите нужное вручную.
+
+Проверить готовность перед обновлением (доступ к БД, раскладка `cdr`, версия
+Node.js, порт, веб-сервер):
+
+```bash
+sudo ./install.sh --check
+```
 
 ---
 
@@ -355,6 +410,10 @@ sudo ./uninstall.sh --keep-data     # оставить таблицы прило
 | Время звонков смещено | `config.json` → `data.pbxTimezone` (если БД перенесена с АТС в другом поясе) |
 | Медленно на больших объёмах | считайте сводку окнами (`--days`, `--since`), а не `--full`; при простое добавьте индекс `--create-indexes` |
 | Кракозябры вместо имён | `node bin/detect-charset.js --write` и перезапуск сервиса |
+| Причина отбоя везде 0 | CEL выключен — либо включите `cel_odbc`/`cel_mysql`, либо пишите причину в CDR из диалплана (см. §6) и укажите `dialplan.hangupCauseField` |
+| Пустой раздел «Конференции» | в `cdr` нет строк с `lastapp = ConfBridge`; проверьте `SELECT COUNT(*) FROM cdr WHERE lastapp IN ('ConfBridge','MeetMe')` |
+| Конференция есть, записи нет | шаблоны в «Записях разговоров»: имя файла задаёт диалплан, а `record_file_timestamp` дописывает метку времени — шаблон должен заканчиваться `*` |
+| Предупреждение про EOL-ветку Node.js | `curl -fsSL https://deb.nodesource.com/setup_22.x \| bash - && apt install -y nodejs`, затем `systemctl restart cdrisk` |
 
 Проверка интерфейса без браузера (после изменений в коде):
 
@@ -371,9 +430,10 @@ npm test        # node test/ui-smoke.js
   server.js            HTTP-сервис (Express)
   config.json          настройки: БД, порт, записи, часовой пояс   (chmod 640)
   lib/                 API, права, поиск записей, фильтры
-  bin/etl.js           сводка cdr+cel → cdr_calls
+  bin/etl.js           сводка cdr+cel → cdr_calls и конференции
   bin/user.js          управление учётными записями из консоли
   bin/import-queuelog.js  импорт текстовых queue_log
+  bin/detect-charset.js   определение двойной кодировки имён
   bin/package.sh       сборка дистрибутива
   public/              интерфейс (без внешних библиотек и CDN)
   sql/                 схема таблиц приложения

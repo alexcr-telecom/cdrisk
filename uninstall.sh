@@ -61,7 +61,8 @@ if [[ "$KEEP_DATA" == "no" && -f "${PREFIX}/config.json" ]]; then
     [[ -n "$DB_ROOT_PASS" ]] && mysql_cmd=(mysql -u "$DB_ROOT_USER" -p"$DB_ROOT_PASS")
     "${mysql_cmd[@]}" "$DB" <<SQL 2>/dev/null && echo "✓ таблицы cdrisk_* и cdr_calls удалены из ${DB}" || \
       echo "! не удалось удалить таблицы — сделайте вручную"
-DROP TABLE IF EXISTS cdrisk_sessions, cdrisk_audit, cdrisk_users, cdr_calls, cdr_calls_state;
+DROP TABLE IF EXISTS cdrisk_sessions, cdrisk_audit, cdrisk_users, cdr_conf_members,
+                     cdr_conferences, cdr_calls, cdr_calls_state;
 SQL
     # DROP USER IF EXISTS нет в MariaDB 5.5 — просто игнорируем ошибку
     if [[ -n "$USER" ]]; then

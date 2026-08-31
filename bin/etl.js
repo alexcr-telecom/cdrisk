@@ -42,6 +42,22 @@ const notLocal = LOCAL_PREFIXES.length
   : '';
 const queueCtx = (config.dialplan.queueContexts || ['ext-queues']).map((c) => `'${c}'`).join(',');
 
+/**
+ * Причина отбоя (Q.850) приходит из CEL-события HANGUP. Если CEL выключен, её
+ * можно писать в CDR прямо из диалплана — см. README, раздел «Причина отбоя»:
+ *   Set(CDR(userfield)=cause=${HANGUPCAUSE})
+ * Колонка задаётся в config.json → dialplan.hangupCauseField; принимается и
+ * «16», и «cause=16», и «cause=16;что-то ещё».
+ */
+function hangupCauseExpr(schema) {
+  const col = (config.dialplan || {}).hangupCauseField;
+  if (!col || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(col)) return null;
+  if (schema && schema.columns.length && !schema.columns.includes(col)) return null;
+  // в строгом режиме CAST мусора — ошибка, поэтому сначала проверяем, что это цифры
+  const txt = `SUBSTRING_INDEX(SUBSTRING_INDEX(\`${col}\`, 'cause=', -1), ';', 1)`;
+  return `CASE WHEN ${txt} REGEXP '^[0-9]{1,3}$' THEN CAST(${txt} AS UNSIGNED) ELSE 0 END`;
+}
+
 // tie-breaker column when ordering the legs of one call: stock FreePBX cdr
 // has no `id`, only `sequence`
 let ORD = 'id';
@@ -128,6 +144,7 @@ async function loadCalls(from, to, overlapMinutes) {
   // «главное» плечо: до Asterisk 12 linkedid нет, все плечи звонка равнозначны
   const MASTER = S.hasLinkedid ? '(uniqueid = linkedid)' : '1';
   const REC = settings.recordingExpr(S);
+  const CAUSE = hangupCauseExpr(S);
 
   const lower = from
     ? `AND ${START} >= DATE_SUB(${esc(from)}, INTERVAL ${overlapMinutes} MINUTE)`
@@ -139,7 +156,7 @@ async function loadCalls(from, to, overlapMinutes) {
   const sql = `
 INSERT INTO cdr_calls
   (linkedid, calldate, enddate, direction, src, src_name, dst, did, trunk, queue, agent,
-   disposition, duration, billsec, waitsec, legs, attempts, recordingfile)
+   disposition, duration, billsec, waitsec, legs, attempts, recordingfile, hangupcause)
 SELECT
   a.linkedid,
   a.calldate,
@@ -167,7 +184,8 @@ SELECT
   a.duration, a.billsec,
   GREATEST(0, CAST(${fld(6)} AS SIGNED) - CAST(${fld(7)} AS SIGNED))          AS waitsec,
   a.legs, a.attempts,
-  COALESCE(a.recordingfile, '')                             AS recordingfile
+  COALESCE(a.recordingfile, '')                             AS recordingfile,
+  COALESCE(a.hangupcause, 0)                                AS hangupcause
 FROM (
   SELECT ${CALLID}                                          AS linkedid,
          MIN(${START})                                      AS calldate,
@@ -181,6 +199,7 @@ FROM (
          MAX(disposition = 'NO ANSWER')                     AS any_noanswer,
          MAX(NULLIF(${S.opt('did')}, ''))                   AS did,
          MAX(NULLIF(${REC}, ''))                            AS recordingfile,
+         ${CAUSE ? `MAX(${CAUSE})` : '0'}                    AS hangupcause,
          -- очередь: контекст ext-queues либо приложение Queue (у FreePBX
          -- очередные звонки часто идут через from-internal)
          MAX(CASE WHEN dcontext IN (${queueCtx}) THEN dst
@@ -216,7 +235,7 @@ ON DUPLICATE KEY UPDATE
   trunk = VALUES(trunk), queue = VALUES(queue), agent = VALUES(agent),
   disposition = VALUES(disposition), duration = VALUES(duration), billsec = VALUES(billsec),
   waitsec = VALUES(waitsec), legs = VALUES(legs), attempts = VALUES(attempts),
-  recordingfile = VALUES(recordingfile)`;
+  recordingfile = VALUES(recordingfile), hangupcause = VALUES(hangupcause)`;
 
   const [res] = await getPool().query(sql);
   return res.affectedRows;
@@ -260,7 +279,7 @@ SET c.enddate     = e.end_at,
     c.transfers   = LEAST(127, COALESCE(e.transfers, 0)),
     c.waitsec     = GREATEST(0, TIMESTAMPDIFF(SECOND, e.start_at,
                       COALESCE(CASE WHEN c.disposition = 'ANSWERED' THEN e.bridge_at END, e.end_at))),
-    c.hangupcause = COALESCE(${jsonNum('e.hup', 'hangupcause')}, 0),
+    c.hangupcause = COALESCE(${jsonNum('e.hup', 'hangupcause')}, c.hangupcause, 0),
     c.hangup_by   = CASE
         WHEN e.hup IS NULL THEN ''
         WHEN ${jsonStr('e.hup', 'hangupsource')} = '' THEN ''
