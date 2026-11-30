@@ -30,20 +30,25 @@ asteriskcdrdb (MariaDB АТС)   CDRisk подключается напряму�
 
 ## Установка
 
-Полное руководство — [INSTALL.md](INSTALL.md): CentOS/RHEL 7–9 (в т.ч. FreePBX),
-Debian, Ubuntu; установка одним скриптом, в том числе на машине без интернета.
+Установщиков два — под FreePBX и под чистый Asterisk. Разница в одном: на
+FreePBX запись CDR/CEL уже настроена и конфигурация АТС не трогается, а на
+чистом Asterisk установщик при необходимости настраивает её сам (таблицы `cdr`
+и `cel`, ODBC-источник, секции в `/etc/asterisk`).
+
+| Ваша АТС | Инструкция | Установщик |
+|---|---|---|
+| FreePBX | [docs/INSTALL-FREEPBX.md](docs/INSTALL-FREEPBX.md) | `sudo ./install-freepbx.sh` |
+| Asterisk без FreePBX | [docs/INSTALL-ASTERISK.md](docs/INSTALL-ASTERISK.md) | `sudo ./install-asterisk.sh` |
 
 ```bash
-sudo ./install.sh              # определит систему, FreePBX, БД и веб-сервер
-sudo ./install.sh --check      # проверить готовность, ничего не меняя
-sudo ./install.sh --dry-run    # посмотреть, что будет сделано
-sudo ./install.sh --upgrade    # обновить установленную копию
-./bin/package.sh               # собрать дистрибутив для переноса на АТС
-```
+sudo ./install.sh              # определит АТС и запустит нужное издание
+sudo ./install-freepbx.sh --check    # проверить готовность, ничего не меняя
+sudo ./install-asterisk.sh --dry-run # посмотреть, что будет сделано
+sudo ./install-freepbx.sh --upgrade  # обновить установленную копию
 
-Доступ к БД берётся из конфигов АТС (`/etc/freepbx.conf`, `/etc/amportal.conf`,
-`CDRDBNAME` в настройках FreePBX, `cdr_mysql.conf`, DSN из `odbc.ini`), ветка
-Node.js выбирается по glibc: 22.x, а на CentOS 7 и Ubuntu 18.04 — 16.x.
+./bin/package.sh --edition freepbx   # архив для переноса на АТС
+./bin/package.sh --edition asterisk
+```
 
 На этом сервере приложение установлено в `/var/www/html/cdrisk`
 (установщик по умолчанию кладёт в `/opt/cdrisk`).
@@ -216,7 +221,7 @@ exten => h,1,Set(CDR(userfield)=cause=${HANGUPCAUSE})
 | `did`, `cnum`, `cnam` | есть | нет — имя берётся из `clid` |
 | `cel`, `queuelog` | обычно есть | может не быть — разделы деградируют, а не падают |
 
-Определённая раскладка печатается при запуске ETL и в `./install.sh --check`.
+Определённая раскладка печатается при запуске ETL и в `--check` любого из установщиков.
 Сравнение идентификаторов приводится к коллации сводки, поэтому таблицы АТС в
 `latin1`/`utf8mb4_general_ci` не ломают отчёты.
 
