@@ -31,23 +31,49 @@ asteriskcdrdb (MariaDB АТС)   CDRisk подключается напряму�
 ## Установка
 
 Установщиков два — под FreePBX и под чистый Asterisk. Разница в одном: на
-FreePBX запись CDR/CEL уже настроена и конфигурация АТС не трогается, а на
-чистом Asterisk установщик при необходимости настраивает её сам (таблицы `cdr`
-и `cel`, ODBC-источник, секции в `/etc/asterisk`).
+FreePBX запись CDR/CEL уже настроена, и конфигурация АТС не трогается; на
+чистом Asterisk настраивать её обычно некому, поэтому установщик при
+необходимости делает это сам (таблицы `cdr` и `cel`, ODBC-источник, секции в
+`/etc/asterisk`).
 
-| Ваша АТС | Инструкция | Установщик |
+| Ваша АТС | Установщик | Инструкция |
 |---|---|---|
-| FreePBX | [docs/INSTALL-FREEPBX.md](docs/INSTALL-FREEPBX.md) | `sudo ./install-freepbx.sh` |
-| Asterisk без FreePBX | [docs/INSTALL-ASTERISK.md](docs/INSTALL-ASTERISK.md) | `sudo ./install-asterisk.sh` |
+| FreePBX | `install-freepbx.sh` | [docs/INSTALL-FREEPBX.md](docs/INSTALL-FREEPBX.md) |
+| Asterisk без FreePBX | `install-asterisk.sh` | [docs/INSTALL-ASTERISK.md](docs/INSTALL-ASTERISK.md) |
+
+**Шаг 1 — собрать архив.** Делается там, где лежит этот репозиторий (не на
+АТС). В архив кладётся только одно издание: свой установщик и своя инструкция.
 
 ```bash
-sudo ./install.sh              # определит АТС и запустит нужное издание
-sudo ./install-freepbx.sh --check    # проверить готовность, ничего не меняя
-sudo ./install-asterisk.sh --dry-run # посмотреть, что будет сделано
-sudo ./install-freepbx.sh --upgrade  # обновить установленную копию
+./bin/package.sh --edition freepbx     # → cdrisk-freepbx-<версия>.tar.gz
+./bin/package.sh --edition asterisk    # → cdrisk-asterisk-<версия>.tar.gz
+```
 
-./bin/package.sh --edition freepbx   # архив для переноса на АТС
-./bin/package.sh --edition asterisk
+Зависимости упаковываются внутрь, поэтому на АТС не нужен ни npm, ни интернет.
+
+**Шаг 2 — поставить на АТС.** Скопировать архив, распаковать и запустить
+установщик своего издания:
+
+```bash
+tar -xzf cdrisk-freepbx-<версия>.tar.gz
+cd cdrisk-freepbx-<версия>
+sudo ./install-freepbx.sh
+```
+
+Флаги одинаковые у обоих установщиков:
+
+| флаг | что делает |
+|---|---|
+| `--check` | отчёт о готовности машины, ничего не меняет |
+| `--dry-run` | показать команды, ничего не выполнять |
+| `--upgrade` | обновить установленную копию: файлы и схему, не трогая config.json и БД |
+| `--help` | все параметры, включая флаги конкретного издания |
+
+Если не уверены, что стоит на машине, есть `install.sh` — он определяет АТС и
+запускает нужное издание (в архивы не входит, живёт только в репозитории):
+
+```bash
+sudo ./install.sh --check
 ```
 
 На этом сервере приложение установлено в `/var/www/html/cdrisk`
