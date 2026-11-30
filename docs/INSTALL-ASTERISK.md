@@ -71,6 +71,39 @@ sudo ./install-asterisk.sh --no-setup-cdr
 
 ---
 
+### Что ставится на чистой машине
+
+Установщик рассчитан на пустой Debian/Ubuntu, где кроме самого Asterisk ничего
+нет. Чего не хватает — ставит из репозиториев, уже установленное не трогает:
+
+| Что | Debian / Ubuntu | CentOS / RHEL / Rocky / Alma |
+|---|---|---|
+| Node.js | NodeSource `setup_22.x` → `nodejs` (сейчас 22.23.x LTS) | NodeSource `setup_22.x`, на 8–9 сначала пробуется модуль `nodejs:22` |
+| Сервер БД, если его нет | `mariadb-server` + `systemctl enable --now mariadb` | `mariadb-server` |
+| Клиент БД | `mariadb-client` | `mariadb` |
+| ODBC для записи CDR/CEL | `unixodbc`, `odbc-mariadb` | `unixODBC`, `mariadb-connector-odbc` |
+| Веб-сервер, если его нет | `nginx` | `nginx` |
+| Мелочи | `curl`, `tar` | `curl`, `tar` |
+
+Версия Node.js берётся не из дистрибутива (там она обычно старая), а из
+NodeSource — ветка 22.x, LTS с поддержкой до апреля 2027. На системах с
+glibc < 2.28 (CentOS 7, Ubuntu 18.04) Node 22 физически не запускается, туда
+ставится 16.x. Задать ветку вручную — `--node-version 24`.
+
+Что можно отключить:
+
+```
+--skip-deps        вообще ничего не ставить (всё уже есть)
+--no-db-server     не ставить MariaDB (база на другой машине: --db-host)
+--webserver none   не настраивать и не ставить веб-сервер
+--no-setup-cdr     не трогать конфигурацию Asterisk
+```
+
+Если база на отдельной машине, укажите `--db-host` — тогда MariaDB локально не
+ставится, а в `odbc.ini` пропишется тот же адрес.
+
+---
+
 ## 2. Запись CDR и CEL в MySQL
 
 Эту часть делает только это издание и только если запись ещё не настроена

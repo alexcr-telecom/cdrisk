@@ -53,6 +53,7 @@ CHECK_ONLY="no"
 PORT_EXPLICIT="no"
 UPGRADE="no"
 NODE_WANT=""            # ветка Node.js; пусто — выбирается автоматически
+DO_DB_SERVER="yes"      # ставить MariaDB, если сервера БД на машине нет
 
 # Ветки Node.js: минимальная, на которой работает приложение, и та, что ставим
 # по умолчанию. NODE_EOL — ветки, снятые с поддержки (обновляйте при релизе).
@@ -98,6 +99,7 @@ CDRisk ${VERSION} — установка${EDITION_TITLE:+ (${EDITION_TITLE})}
   --skip-deps          не ставить пакеты (Node.js уже есть)
   --node-version N     ветка Node.js для установки (по умолчанию ${NODE_DEFAULT},
                        для систем с glibc < 2.28 — ${NODE_LEGACY})
+  --no-db-server       не ставить MariaDB, даже если сервера БД нет
   --upgrade            обновить уже установленную копию: только файлы, unit-ы
                        и миграции схемы; config.json, БД и пользователи не трогаются
   --check              проверить готовность системы и выйти (ничего не менять)
@@ -132,6 +134,7 @@ parse_args() {
     --skip-etl) DO_ETL="no"; shift;;
     --skip-deps) DO_DEPS="no"; shift;;
     --node-version) NODE_WANT="$2"; shift 2;;
+    --no-db-server) DO_DB_SERVER="no"; shift;;
     --upgrade) UPGRADE="yes"; shift;;
     --check) CHECK_ONLY="yes"; shift;;
     --dry-run) DRY_RUN="yes"; shift;;
@@ -441,6 +444,52 @@ install_node() {
   c_ok "Node.js $(node -v)"
 }
 
+# Сервер БД: на чистой машине (Asterisk собран из исходников, FreePBX нет) его
+# может не быть вовсе — тогда ставим MariaDB из репозитория дистрибутива.
+db_server_installed() {
+  command -v mysqld >/dev/null 2>&1 || command -v mariadbd >/dev/null 2>&1 \
+    || systemctl list-unit-files 2>/dev/null | grep -qE '^(mariadb|mysql|mysqld)\.service'
+}
+
+db_server_running() {
+  systemctl is-active --quiet mariadb 2>/dev/null \
+    || systemctl is-active --quiet mysql 2>/dev/null \
+    || systemctl is-active --quiet mysqld 2>/dev/null \
+    || mysqladmin ping >/dev/null 2>&1
+}
+
+ensure_db_server() {
+  # внешняя база — не наше дело
+  [[ "$DB_HOST" == "127.0.0.1" || "$DB_HOST" == "localhost" ]] || return 0
+  db_server_running && return 0
+
+  if db_server_installed; then
+    c_info "сервер БД установлен, но не запущен — запускаю"
+    run "systemctl enable --now mariadb" || run "systemctl enable --now mysql" || true
+  else
+    if [[ "$DO_DB_SERVER" != "yes" || "$DO_DEPS" != "yes" ]]; then
+      c_warn "сервера MariaDB/MySQL на машине нет, установка отключена — база должна быть внешней"
+      return 0
+    fi
+    c_info "сервера БД нет — ставлю MariaDB"
+    if [[ "$OS_FAMILY" == "rhel" ]]; then
+      run "$PKG -y install mariadb-server"
+    else
+      run "DEBIAN_FRONTEND=noninteractive $PKG install -y mariadb-server"
+    fi
+    run "systemctl enable --now mariadb" || run "systemctl enable --now mysql" || true
+  fi
+
+  [[ "$DRY_RUN" == "yes" ]] && return 0
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do db_server_running && break; sleep 1; done
+  if db_server_running; then
+    c_ok "сервер БД: $(mysql -N -e 'SELECT VERSION()' 2>/dev/null | head -1 || echo 'запущен')"
+  else
+    c_warn "сервер БД не поднялся — проверьте: systemctl status mariadb"
+  fi
+}
+
 install_prereqs() {
   [[ "$DO_DEPS" == "yes" ]] || return 0
   local pkgs=(curl tar)
@@ -712,6 +761,22 @@ pick_webserver() {
     WEBSERVER="apache"
   elif systemctl is-active --quiet nginx 2>/dev/null; then
     WEBSERVER="nginx"
+  elif command -v nginx >/dev/null 2>&1; then
+    run "systemctl enable --now nginx" || true
+    WEBSERVER="nginx"
+  elif command -v httpd >/dev/null 2>&1 || command -v apache2 >/dev/null 2>&1; then
+    run "systemctl enable --now httpd" || run "systemctl enable --now apache2" || true
+    WEBSERVER="apache"
+  elif [[ "$DO_DEPS" == "yes" && "$CHECK_ONLY" != "yes" ]]; then
+    # на чистой машине веб-сервера нет вовсе — ставим nginx, иначе статистика
+    # останется доступной только на 127.0.0.1
+    c_info "веб-сервер не найден — ставлю nginx"
+    if [[ "$OS_FAMILY" == "rhel" ]]; then
+      run "$PKG -y install nginx" && WEBSERVER="nginx" || WEBSERVER="none"
+    else
+      run "DEBIAN_FRONTEND=noninteractive $PKG install -y nginx" && WEBSERVER="nginx" || WEBSERVER="none"
+    fi
+    [[ "$WEBSERVER" == "nginx" ]] && run "systemctl enable --now nginx" || true
   else
     WEBSERVER="none"
   fi
@@ -818,7 +883,13 @@ preflight_report() {
 
   detect_db_admin || true
   if [[ -z "$ADMIN_MODE" ]]; then
-    c_err "нет доступа к MariaDB/MySQL — укажите --db-root-user/--db-root-pass"
+    if ! db_server_installed && [[ "$DO_DB_SERVER" == "yes" && "$DO_DEPS" == "yes" ]]; then
+      c_info "сервера MariaDB/MySQL нет — установщик поставит mariadb-server"
+    elif db_server_installed && ! db_server_running; then
+      c_info "сервер БД установлен, но остановлен — установщик его запустит"
+    else
+      c_err "нет доступа к MariaDB/MySQL — укажите --db-root-user/--db-root-pass"
+    fi
   else
     c_ok "БД ${DB_NAME} на ${DB_HOST}:${DB_PORT}, режим доступа: ${ADMIN_MODE}"
     local ver; ver=$(mysql_admin -N -e "SELECT VERSION()" 2>/dev/null | head -1 || true)
@@ -871,7 +942,11 @@ preflight_report() {
   port_busy "$PORT" && c_warn "порт ${PORT} занят (будет выбран следующий свободный)" \
                     || c_ok "порт ${PORT} свободен"
   pick_webserver
-  c_ok "веб-сервер: ${WEBSERVER}"
+  if [[ "$WEBSERVER" == "none" ]]; then
+    c_info "веб-сервера на машине нет — установщик поставит nginx"
+  else
+    c_ok "веб-сервер: ${WEBSERVER}"
+  fi
   c_info "часовой пояс АТС: ${PBX_TZ}"
   edition_preflight
   echo "─────────────────────────────────────────────────────────────"
@@ -923,6 +998,7 @@ fi
 
 pick_port
 install_prereqs
+ensure_db_server
 install_node
 install_files
 resolve_node
